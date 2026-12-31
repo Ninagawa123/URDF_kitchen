@@ -36,6 +36,7 @@ import os
 import xml.etree.ElementTree as ET
 import base64
 import copy
+import functools
 import shutil
 import datetime
 import tempfile
@@ -6662,7 +6663,34 @@ class CircularProgressBar(QtWidgets.QWidget):
         painter.drawText(10, 10, 80, 80, QtCore.Qt.AlignmentFlag.AlignCenter, f"{int(self.value)}%")
 
 
+def bulk_load(func):
+    """Run func(graph, ...) as one bulk load.
+
+    Per-connection position recalculation and intermediate 3D renders are skipped
+    while it runs (each costs O(nodes), so a load would be O(nodes^2)). func must
+    call recalculate_all_positions() itself. Nested calls are allowed, and the
+    view is rendered once when the outermost call ends, even after an error.
+    """
+    @functools.wraps(func)
+    def wrapper(graph, *args, **kwargs):
+        viewer = getattr(graph, 'stl_viewer', None)
+        graph._bulk_load_depth += 1
+        if viewer:
+            viewer.render_suspended = True
+        try:
+            return func(graph, *args, **kwargs)
+        finally:
+            graph._bulk_load_depth -= 1
+            if graph._bulk_load_depth == 0 and viewer:
+                viewer.render_suspended = False
+                viewer.render_to_image()
+    return wrapper
+
+
 class STLViewerWidget(QtWidgets.QWidget):
+    # True during a bulk load: render_to_image() does nothing (see bulk_load)
+    render_suspended = False
+
     def __init__(self, parent=None):
         super(STLViewerWidget, self).__init__(parent)
         self.stl_actors = {}
@@ -6942,6 +6970,8 @@ class STLViewerWidget(QtWidgets.QWidget):
 
     def render_to_image(self):
         """Render VTK scene offscreen and display as image in QLabel"""
+        if self.render_suspended:
+            return
         try:
             # Qlabel size : vtk qlabel
             widget_size = self.vtk_display.size()
@@ -9184,8 +9214,10 @@ class STLViewerWidget(QtWidgets.QWidget):
                 self.progress_bar.setValue(int(remaining))
                 QtWidgets.QApplication.processEvents()
 
-            self.reset_camera()
-            self.render_to_image()
+            # A bulk load fits the camera once at the end
+            if not self.render_suspended:
+                self.reset_camera()
+                self.render_to_image()
 
             # 0% 0
             if show_progress:
@@ -9667,6 +9699,7 @@ class ClosedLoopInspectorWindow(QtWidgets.QWidget):
 class CustomNodeGraph(NodeGraph):
     def __init__(self, stl_viewer):
         super(CustomNodeGraph, self).__init__()
+        self._bulk_load_depth = 0  # > 0 while a project is loading (see bulk_load)
         self.stl_viewer = stl_viewer
         self.robot_name = "robot_x"
         self.project_dir = None
@@ -10837,8 +10870,9 @@ class CustomNodeGraph(NodeGraph):
             self.update_node_color_by_connection(child_node)
 
             # Position
-            print("Recalculating all node positions after connection...")
-            self.recalculate_all_positions()
+            if not self._bulk_load_depth:
+                print("Recalculating all node positions after connection...")
+                self.recalculate_all_positions()
 
         except Exception as e:
             print(f"Error in port connection: {str(e)}")
@@ -10872,8 +10906,9 @@ class CustomNodeGraph(NodeGraph):
             self.update_node_color_by_connection(child_node)
 
             # Position
-            print("Recalculating all node positions after disconnection...")
-            self.recalculate_all_positions()
+            if not self._bulk_load_depth:
+                print("Recalculating all node positions after disconnection...")
+                self.recalculate_all_positions()
 
         except Exception as e:
             print(f"Error in port disconnection: {str(e)}")
@@ -13705,6 +13740,7 @@ class CustomNodeGraph(NodeGraph):
             report.append("Re-load the project after placing the files to retry.")
         QtWidgets.QMessageBox.information(None, "Missing Files Resolution", "\n".join(report))
 
+    @bulk_load
     def load_project(self, file_path=None):
         """textload(textーtext)"""
         print("\n=== Starting Project Load ===")
@@ -20060,6 +20096,7 @@ class CustomNodeGraph(NodeGraph):
             return None
 
 # Todo
+@bulk_load
 def load_project(graph):
     """textload"""
     try:
@@ -20174,7 +20211,8 @@ def load_project(graph):
                         else:
                             if os.path.exists(stl_path):
                                 print(f"Using absolute STL path for node {node.name()}: {stl_path}")
-                                if graph.stl_viewer:
+                                # Usually already loaded by graph.load_project()
+                                if graph.stl_viewer and node not in graph.stl_viewer.stl_actors:
                                     # Update STL
                                     if total_stl_loads > 0 and hasattr(graph.stl_viewer, 'progress_bar'):
                                         stl_progress = int((stl_index / total_stl_loads) * current_progress)
