@@ -2227,6 +2227,7 @@ class MJCFParser:
         meshes_data = self._parse_assets(root, mjcf_file_path, working_dir)
 
         # Parse body hierarchy
+        self._import_warnings = []  # Source features that nodes cannot represent
         bodies_data = []
         joints_data = []
         worldbody = root.find('worldbody')
@@ -2237,6 +2238,9 @@ class MJCFParser:
 
         if self.verbose:
             print(f"Parsed {len(bodies_data)} bodies and {len(joints_data)} joints")
+
+        # Node origins are placed at the joints, so move body contents accordingly
+        self._rebase_bodies_to_joint_origin(bodies_data, joints_data)
 
         # Parse equality constraints (closed-loop joints)
         closed_loop_joints = self._parse_equality(root, bodies_data)
@@ -2261,6 +2265,7 @@ class MJCFParser:
             'meshes': meshes_data,
             'eulerseq': eulerseq,
             'default_classes': default_classes,
+            'import_warnings': self._import_warnings,
             'closed_loop_joints': closed_loop_joints,  # Add closed-loop joint information
             'actuators': actuators_data,  # Add actuator parameters
             'ir': ir  # New IR structure
@@ -3183,10 +3188,11 @@ class MJCFParser:
                             'rpy': geom_rpy
                         }
 
-                # Set as collision mesh if collision geom (for backward compatibility)
-                if is_collision_geom and body_data['collision_mesh'] is None:
-                    body_data['collision_mesh'] = mesh_path
-                    # Also add to colliders list with rotation from geom quat/euler
+                if is_collision_geom:
+                    # Keep the first collision mesh for backward compatibility
+                    if body_data['collision_mesh'] is None:
+                        body_data['collision_mesh'] = mesh_path
+                    # Add to colliders list with rotation from geom quat/euler
                     collider_rotation_deg = [math.degrees(r) for r in geom_rpy]  # Convert to degrees
                     collider_data = {
                         'type': 'mesh',
@@ -3475,9 +3481,12 @@ class MJCFParser:
             
             # Apply default class settings
             # Start with parent childclass defaults, then apply joint class defaults
+            # The top-level <default> (unnamed or "main") applies to every joint
             joint_defaults = {}
+            for global_class in (None, 'main'):
+                joint_defaults.update(default_classes.get(global_class, {}))
             if body_childclass and body_childclass in default_classes:
-                joint_defaults = default_classes[body_childclass].copy()
+                joint_defaults.update(default_classes[body_childclass])
             if joint_class and joint_class in default_classes:
                 # Merge joint class defaults (overwrite parent defaults)
                 for key, value in default_classes[joint_class].items():
@@ -3557,6 +3566,11 @@ class MJCFParser:
                 except Exception:
                     joint_pos_local = [0.0, 0.0, 0.0]
 
+            # The first joint defines the node origin (see _rebase_bodies_to_joint_origin).
+            # MuJoCo ignores pos on free joints.
+            if joint_type != 'free':
+                body_data.setdefault('joint_offset', list(joint_pos_local))
+
             if any(v != 0.0 for v in joint_pos_local):
                 body_pos_np = np.array(body_data['pos'])
                 joint_pos_np = np.array(joint_pos_local)
@@ -3618,6 +3632,10 @@ class MJCFParser:
             if 'joint_stiffness' in joint_defaults:
                 joint_data['dynamics']['stiffness'] = joint_defaults['joint_stiffness']
 
+            # Apply default class margin if available
+            if 'joint_margin' in joint_defaults:
+                joint_data['dynamics']['margin'] = joint_defaults['joint_margin']
+
             # Parse range (limits)
             range_str = joint_elem.get('range')
             if range_str:
@@ -3677,7 +3695,29 @@ class MJCFParser:
                 # if self.verbose:
                 #     print(f"{'  ' * level}    Joint '{joint_name}' ref angle: {ref_value} {angle_unit} = {ref_angle_deg} degrees")
 
+            # Nodes only store which axis is used (always the positive direction).
+            # Reversing the axis is equivalent to negating the joint coordinate.
+            if joint_type in ('hinge', 'slide'):
+                if axis_local[max_idx] < 0:
+                    joint_data['axis'] = [-v for v in joint_data['axis']]
+                    limit = joint_data['limit']
+                    limit['lower'], limit['upper'] = -limit['upper'], -limit['lower']
+                    if 'slide_lower' in joint_data:
+                        joint_data['slide_lower'], joint_data['slide_upper'] = (
+                            -joint_data['slide_upper'], -joint_data['slide_lower'])
+                    if 'ref' in joint_data:
+                        joint_data['ref'] = -joint_data['ref']
+
+                axis_length = math.sqrt(sum(v * v for v in axis_local))
+                if abs_axis[max_idx] < 0.999 * axis_length:
+                    self._import_warnings.append(
+                        f"Joint '{joint_name}': tilted axis {axis_local} was approximated by {'XYZ'[max_idx]}")
+
             joints_data.append(joint_data)
+
+        if len(joint_elems) > 1:
+            self._import_warnings.append(
+                f"Body '{body_name}': has {len(joint_elems)} joints, only one is supported")
 
         # If this body has no joint element, it is fixed to its parent in MJCF.
         # Create a synthetic fixed joint so the node graph has a proper origin.
@@ -4128,6 +4168,66 @@ class MJCFParser:
         
         return textures
 
+    def _rebase_bodies_to_joint_origin(self, bodies_data, joints_data):
+        """Move each body frame to its joint position.
+
+        A node's origin is its joint origin, but MJCF allows the joint to be offset
+        from the body frame (<joint pos="...">). Everything expressed in the body
+        frame (geoms, inertial, child bodies) must be shifted by the opposite amount,
+        otherwise the body and all of its descendants are displaced by the offset.
+        """
+        def minus(xyz, offset):
+            return [a - b for a, b in zip(xyz, offset)]
+
+        offsets = {
+            body['name']: body['joint_offset'] for body in bodies_data
+            if any(v != 0.0 for v in body.get('joint_offset', []))
+        }
+        if not offsets:
+            return
+
+        for body in bodies_data:
+            offset = offsets.get(body['name'])
+            if offset:
+                body['inertial_origin']['xyz'] = minus(body['inertial_origin']['xyz'], offset)
+                body['visual_origin']['xyz'] = minus(body['visual_origin']['xyz'], offset)
+                for visual in body['visuals']:
+                    visual['pos'] = minus(visual['pos'], offset)
+                # Primitive collider data can be shared between entries; shift each dict once
+                primitives = {}
+                for collider in body['colliders']:
+                    collider['position'] = minus(collider['position'], offset)
+                    if collider.get('data'):
+                        primitives[id(collider['data'])] = collider['data']
+                if body.get('collider_data'):
+                    primitives[id(body['collider_data'])] = body['collider_data']
+                for primitive in primitives.values():
+                    primitive['position'] = minus(primitive['position'], offset)
+
+                # The body frame itself moves to the joint (expressed in the parent frame)
+                rotation = self.conversion_utils.quat_to_rotation_matrix(body['quat'])
+                body['pos'] = (np.array(body['pos']) + rotation @ np.array(offset)).tolist()
+
+            parent_offset = offsets.get(body['parent'])
+            if parent_offset:
+                body['pos'] = minus(body['pos'], parent_offset)
+
+        for joint in joints_data:
+            parent_offset = offsets.get(joint['parent'])
+            if parent_offset:
+                joint['origin_xyz'] = minus(joint['origin_xyz'], parent_offset)
+
+    def _body_world_pose(self, body_name, body_dict):
+        """Return (rotation matrix, position) of a body at the zero joint configuration"""
+        rotation, position = np.eye(3), np.zeros(3)
+        while body_name in body_dict:
+            body = body_dict[body_name]
+            body_rotation = np.array(self.conversion_utils.quat_to_rotation_matrix(body['quat']))
+            position = np.array(body['pos']) + body_rotation @ position
+            rotation = body_rotation @ rotation
+            body_name = body['parent']
+        return rotation, position
+
     def _parse_equality(self, root, bodies_data):
         """Parse equality constraints (closed-loop joints) from MJCF.
 
@@ -4160,6 +4260,12 @@ class MJCFParser:
         # Build body name to body data mapping for quick lookup
         body_dict = {body['name']: body for body in bodies_data}
 
+        for elem in equality_elem:
+            if elem.tag != 'connect':
+                targets = [elem.get(key) for key in ('joint1', 'joint2', 'body1', 'body2') if elem.get(key)]
+                self._import_warnings.append(
+                    f"Equality <{elem.tag}> '{elem.get('name', '')}' ({', '.join(targets)}) was not imported")
+
         # Parse <connect> elements (ball joints connecting two bodies)
         for connect_elem in equality_elem.findall('connect'):
             body1_name = connect_elem.get('body1')
@@ -4189,6 +4295,15 @@ class MJCFParser:
                 if len(anchor_values) >= 3:
                     anchor_xyz = anchor_values[:3]
 
+            # Node origin of body1 is at its joint
+            joint_offset = body_dict[body1_name].get('joint_offset', [0.0, 0.0, 0.0])
+            anchor_xyz = [a - b for a, b in zip(anchor_xyz, joint_offset)]
+
+            # The same point seen from body2 (MuJoCo derives it from the initial configuration)
+            rot1, pos1 = self._body_world_pose(body1_name, body_dict)
+            rot2, pos2 = self._body_world_pose(body2_name, body_dict)
+            anchor2_xyz = (rot2.T @ (rot1 @ np.array(anchor_xyz) + pos1 - pos2)).tolist()
+
             # IMPORTANT: In MJCF, the anchor attribute specifies a point in body1's
             # local frame. For URDF Kitchen, we use body1 as the parent of the
             # closed-loop joint, so anchor_xyz can be used directly as origin_xyz
@@ -4211,7 +4326,8 @@ class MJCFParser:
                 'limit': {},  # Ball joints typically have no limits
                 'dynamics': {'damping': 0.0, 'friction': 0.0},
                 'original_type': 'ball',  # For compatibility with SDF parser
-                'anchor': anchor_xyz  # Store anchor position for reference
+                'anchor': anchor_xyz,  # Store anchor position for reference
+                'anchor2': anchor2_xyz  # Same point in child (body2) frame
             }
 
             closed_loop_joints.append(joint_data)
@@ -4443,6 +4559,89 @@ def _collapse_urdf_backlash(links_data, joints_data, verbose=True):
         links_data.pop(lname, None)
 
     return collapsed_children
+
+
+def _assign_mjcf_colliders(node, body_data, body_name):
+    """Set the colliders of a node from parsed MJCF body data"""
+    # Multiple colliders support
+    # Initialize colliders list
+    node.colliders = []
+
+    # First, check if colliders list exists in body_data
+    if 'colliders' in body_data and body_data['colliders']:
+        for collider in body_data['colliders']:
+            collider_copy = collider.copy()
+            node.colliders.append(collider_copy)
+            # Debug: Print collider rotation and position
+            print(f"  [IMPORT_DEBUG] Added collider to node '{body_name}':")
+            print(f"    type: {collider_copy.get('type')}")
+            print(f"    position: {collider_copy.get('position', 'NOT SET')}")
+            print(f"    rotation: {collider_copy.get('rotation', 'NOT SET')}")
+            print(f"    mesh: {collider_copy.get('mesh', 'NOT SET')}")
+        print(f"  ✓ Assigned {len(node.colliders)} collider(s) from colliders list to node '{body_name}'")
+
+    # Backward compatibility: migrate old format to colliders list
+    # Only migrate if colliders list is empty
+    if len(node.colliders) == 0:
+        # Set collision mesh information (old format)
+        if body_data.get('collision_mesh'):
+            node.collider_mesh = body_data['collision_mesh']
+            print(f"  ✓ Assigned collision mesh to node '{body_name}': {os.path.basename(body_data['collision_mesh'])}")
+
+            # Enable if collider is explicitly specified
+            collider_enabled = body_data.get('collider_enabled', False)
+            if body_data.get('collider_type') == 'mesh' or body_data.get('collider_enabled'):
+                node.collider_type = body_data.get('collider_type', 'mesh')
+                node.collider_enabled = collider_enabled
+                # Add to colliders list
+                node.colliders.append({
+                    'type': 'mesh',
+                    'enabled': collider_enabled,
+                    'data': None,
+                    'mesh': body_data['collision_mesh'],
+                    'mesh_scale': getattr(node, 'collider_mesh_scale', [1.0, 1.0, 1.0])
+                })
+                print(f"  ✓ Enabled mesh collider for node '{body_name}' (migrated from old format)")
+
+        # Primitive collider (old format)
+        if body_data.get('collider_data'):
+            node.collider_data = body_data['collider_data']
+            node.collider_type = 'primitive'
+            node.collider_enabled = True
+            # Add to colliders list
+            node.colliders.append({
+                'type': 'primitive',
+                'enabled': True,
+                'data': body_data['collider_data'],
+                'mesh': None,
+                'mesh_scale': [1.0, 1.0, 1.0]
+            })
+            print(f"  ✓ Assigned primitive collider to node '{body_name}': {body_data['collider_data']['type']} (migrated from old format)")
+
+    # If still no colliders, check if collider_enabled is True (use visual mesh as collider)
+    if len(node.colliders) == 0 and body_data.get('collider_enabled', False):
+        node.collider_enabled = True
+        node.colliders.append({
+            'type': 'mesh',
+            'enabled': True,
+            'data': None,
+            'mesh': None,  # Use visual mesh
+            'mesh_scale': [1.0, 1.0, 1.0]
+        })
+        print(f"  ✓ Enabled visual mesh as collider for node '{body_name}'")
+
+    # Debug: Print collider status
+    if len(node.colliders) > 0:
+        print(f"  ✓ Node '{body_name}' has {len(node.colliders)} collider(s)")
+        for i, collider in enumerate(node.colliders):
+            print(f"    Collider[{i}]: type={collider.get('type')}, enabled={collider.get('enabled')}")
+    else:
+        print(f"  ✗ Node '{body_name}' has no colliders")
+        print(f"    body_data keys: {list(body_data.keys())}")
+        print(f"    body_data['colliders']: {body_data.get('colliders', 'NOT FOUND')}")
+        print(f"    body_data['collider_enabled']: {body_data.get('collider_enabled', 'NOT FOUND')}")
+        print(f"    body_data['collider_data']: {body_data.get('collider_data', 'NOT FOUND')}")
+        print(f"    body_data['collision_mesh']: {body_data.get('collision_mesh', 'NOT FOUND')}")
 
 
 def _collapse_mjcf_backlash(bodies_data, bodies_data_list, joints_data, verbose=True):
@@ -6311,15 +6510,7 @@ def import_mjcf(graph):
                     base_link_sub_node.stl_file = root_body_data.get('stl_file')
                     base_link_sub_node.mesh_scale = root_body_data.get('mesh_scale', [1.0, 1.0, 1.0])
                     base_link_sub_node.visual_origin = root_body_data.get('visual_origin', {'xyz': [0.0, 0.0, 0.0], 'rpy': [0.0, 0.0, 0.0]})
-                    if root_body_data.get('collision_mesh'):
-                        base_link_sub_node.collider_mesh = root_body_data['collision_mesh']
-                        if root_body_data.get('collider_enabled'):
-                            base_link_sub_node.collider_type = root_body_data.get('collider_type', 'mesh')
-                            base_link_sub_node.collider_enabled = True
-                    if root_body_data.get('collider_data'):
-                        base_link_sub_node.collider_data = root_body_data['collider_data']
-                        base_link_sub_node.collider_type = 'primitive'
-                        base_link_sub_node.collider_enabled = True
+                    _assign_mjcf_colliders(base_link_sub_node, root_body_data, mjcf_root_body_name)
                     # Additional visual
                     base_link_sub_additional_visuals = root_body_data.get('visuals', [])[1:]
 
@@ -6418,23 +6609,7 @@ def import_mjcf(graph):
                 base_link_mjcf_node.mesh_scale = base_data.get('mesh_scale', [1.0, 1.0, 1.0])
                 base_link_mjcf_node.visual_origin = base_data.get('visual_origin', {'xyz': [0.0, 0.0, 0.0], 'rpy': [0.0, 0.0, 0.0]})
 
-                # Collision mesh
-                if base_data.get('collision_mesh'):
-                    base_link_mjcf_node.collider_mesh = base_data['collision_mesh']
-                    print(f"    ✓ Assigned collision mesh to base_link_mjcf: {base_data['collision_mesh']}")
-
-                    # Enable if collider is explicitly specified
-                    if base_data.get('collider_enabled'):
-                        base_link_mjcf_node.collider_type = base_data.get('collider_type', 'mesh')
-                        base_link_mjcf_node.collider_enabled = True
-                        print(f"    ✓ Enabled collider for base_link_mjcf")
-
-                # Primitive collider
-                if base_data.get('collider_data'):
-                    base_link_mjcf_node.collider_data = base_data['collider_data']
-                    base_link_mjcf_node.collider_type = 'primitive'
-                    base_link_mjcf_node.collider_enabled = True
-                    print(f"    ✓ Assigned primitive collider to base_link_mjcf: {base_data['collider_data']['type']}")
+                _assign_mjcf_colliders(base_link_mjcf_node, base_data, 'base_link_mjcf')
 
                 # Connect base_link_sub to base_link_mjcf
                 try:
@@ -6817,85 +6992,7 @@ def import_mjcf(graph):
                 # Set visual origin information
                 node.visual_origin = body_data.get('visual_origin', {'xyz': [0.0, 0.0, 0.0], 'rpy': [0.0, 0.0, 0.0]})
 
-                # Multiple colliders support
-                # Initialize colliders list
-                node.colliders = []
-                
-                # First, check if colliders list exists in body_data
-                if 'colliders' in body_data and body_data['colliders']:
-                    for collider in body_data['colliders']:
-                        collider_copy = collider.copy()
-                        node.colliders.append(collider_copy)
-                        # Debug: Print collider rotation and position
-                        print(f"  [IMPORT_DEBUG] Added collider to node '{body_name}':")
-                        print(f"    type: {collider_copy.get('type')}")
-                        print(f"    position: {collider_copy.get('position', 'NOT SET')}")
-                        print(f"    rotation: {collider_copy.get('rotation', 'NOT SET')}")
-                        print(f"    mesh: {collider_copy.get('mesh', 'NOT SET')}")
-                    print(f"  ✓ Assigned {len(node.colliders)} collider(s) from colliders list to node '{body_name}'")
-                
-                # Backward compatibility: migrate old format to colliders list
-                # Only migrate if colliders list is empty
-                if len(node.colliders) == 0:
-                    # Set collision mesh information (old format)
-                    if body_data.get('collision_mesh'):
-                        node.collider_mesh = body_data['collision_mesh']
-                        print(f"  ✓ Assigned collision mesh to node '{body_name}': {os.path.basename(body_data['collision_mesh'])}")
-
-                        # Enable if collider is explicitly specified
-                        collider_enabled = body_data.get('collider_enabled', False)
-                        if body_data.get('collider_type') == 'mesh' or body_data.get('collider_enabled'):
-                            node.collider_type = body_data.get('collider_type', 'mesh')
-                            node.collider_enabled = collider_enabled
-                            # Add to colliders list
-                            node.colliders.append({
-                                'type': 'mesh',
-                                'enabled': collider_enabled,
-                                'data': None,
-                                'mesh': body_data['collision_mesh'],
-                                'mesh_scale': getattr(node, 'collider_mesh_scale', [1.0, 1.0, 1.0])
-                            })
-                            print(f"  ✓ Enabled mesh collider for node '{body_name}' (migrated from old format)")
-
-                    # Primitive collider (old format)
-                    if body_data.get('collider_data'):
-                        node.collider_data = body_data['collider_data']
-                        node.collider_type = 'primitive'
-                        node.collider_enabled = True
-                        # Add to colliders list
-                        node.colliders.append({
-                            'type': 'primitive',
-                            'enabled': True,
-                            'data': body_data['collider_data'],
-                            'mesh': None,
-                            'mesh_scale': [1.0, 1.0, 1.0]
-                        })
-                        print(f"  ✓ Assigned primitive collider to node '{body_name}': {body_data['collider_data']['type']} (migrated from old format)")
-                
-                # If still no colliders, check if collider_enabled is True (use visual mesh as collider)
-                if len(node.colliders) == 0 and body_data.get('collider_enabled', False):
-                    node.collider_enabled = True
-                    node.colliders.append({
-                        'type': 'mesh',
-                        'enabled': True,
-                        'data': None,
-                        'mesh': None,  # Use visual mesh
-                        'mesh_scale': [1.0, 1.0, 1.0]
-                    })
-                    print(f"  ✓ Enabled visual mesh as collider for node '{body_name}'")
-                
-                # Debug: Print collider status
-                if len(node.colliders) > 0:
-                    print(f"  ✓ Node '{body_name}' has {len(node.colliders)} collider(s)")
-                    for i, collider in enumerate(node.colliders):
-                        print(f"    Collider[{i}]: type={collider.get('type')}, enabled={collider.get('enabled')}")
-                else:
-                    print(f"  ✗ Node '{body_name}' has no colliders")
-                    print(f"    body_data keys: {list(body_data.keys())}")
-                    print(f"    body_data['colliders']: {body_data.get('colliders', 'NOT FOUND')}")
-                    print(f"    body_data['collider_enabled']: {body_data.get('collider_enabled', 'NOT FOUND')}")
-                    print(f"    body_data['collider_data']: {body_data.get('collider_data', 'NOT FOUND')}")
-                    print(f"    body_data['collision_mesh']: {body_data.get('collision_mesh', 'NOT FOUND')}")
+                _assign_mjcf_colliders(node, body_data, body_name)
 
                 # Mesh reversal check
                 # Get is_mesh_reversed flag from body_data (already detected from negative scale values)
@@ -7194,6 +7291,10 @@ def import_mjcf(graph):
                         and getattr(child_node, 'rotation_axis', None) in (0, 1, 2, 5)
                         and not (joint_name and joint_name in actuators_data)):
                     child_node.is_free_joint = True
+                    # Free joints export joint_stiffness as a spring: do not turn the
+                    # node's default Kp into a spring that the source MJCF does not have
+                    if 'stiffness' not in joint_data.get('dynamics', {}) and 'stiffness' not in joint_data:
+                        child_node.joint_stiffness = 0.0
                     print(f"  Set is_free_joint: True (no actuator for joint '{joint_name}')")
 
                 # Set stiffness
@@ -7688,8 +7789,7 @@ def import_mjcf(graph):
                     add_output_and_connect(body1_name, body1_node, anchor_xyz, coincident_node, '1')
 
                     # Connect body2 -> CoincidentNode input '2'
-                    # Note: For body2, anchor is implicitly [0,0,0] in MuJoCo's connect constraint
-                    body2_anchor = [0.0, 0.0, 0.0]
+                    body2_anchor = joint_data.get('anchor2', [0.0, 0.0, 0.0])
                     print(f"  Connecting {body2_name} -> {coincident_node_name}.2")
                     add_output_and_connect(body2_name, body2_node, body2_anchor, coincident_node, '2')
 
@@ -7774,11 +7874,15 @@ def import_mjcf(graph):
                 # Clean up after 5 seconds (wait for mesh loading)
                 QtCore.QTimer.singleShot(5000, cleanup_temp_dir)
 
-            QtWidgets.QMessageBox.information(
-                graph.widget,
-                "MJCF Import Complete",
-                f"Successfully imported {len(bodies_data)} bodies and {len(joints_data)} joints from MJCF file."
-            )
+            message = f"Successfully imported {len(bodies_data)} bodies and {len(joints_data)} joints from MJCF file."
+            import_warnings = mjcf_data.get('import_warnings', [])
+            if import_warnings:
+                max_shown = 10
+                message += "\n\nNot fully imported:\n" + "\n".join(f"- {w}" for w in import_warnings[:max_shown])
+                if len(import_warnings) > max_shown:
+                    message += f"\n... and {len(import_warnings) - max_shown} more"
+                print(message)
+            QtWidgets.QMessageBox.information(graph.widget, "MJCF Import Complete", message)
 
             # Update UI Name: field
             if hasattr(graph, 'name_input') and graph.name_input:

@@ -468,16 +468,18 @@ class CameraController:
         Zoom camera (mouse wheel).
 
         Args:
-            delta: Wheel delta (positive = zoom in, negative = zoom out)
+            delta: Wheel delta (positive = zoom in, negative = zoom out, 120 = one wheel step)
             zoom_factor: Zoom speed (0.1 = 10% per step)
         """
+        # Trackpads send many small deltas, and zero deltas when the fingers are lifted
+        if delta == 0:
+            return
+
         camera = self.renderer.GetActiveCamera()
         current_scale = camera.GetParallelScale()
 
-        if delta > 0:
-            new_scale = current_scale * (1 - zoom_factor)
-        else:
-            new_scale = current_scale * (1 + zoom_factor)
+        # Exponential scaling: opposite deltas cancel out exactly
+        new_scale = current_scale * (1 - zoom_factor) ** (delta / 120.0)
 
         camera.SetParallelScale(new_scale)
         self.renderer.ResetCameraClippingRange()

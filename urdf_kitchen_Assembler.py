@@ -6272,8 +6272,11 @@ class SettingsDialog(QtWidgets.QDialog):
             - massless_decoration: extra visual (_dec*) collapsed into parent geom on export
             - is_imu_site / is_camera_node: emitted as <site>/<camera>, not a body
             - CoincidentNode / ClosedLoopJointNode: constraint-only, no servo joint
+            - is_free_joint: passive joint, no servo
             """
             if getattr(n, 'massless_decoration', False):
+                return True
+            if getattr(n, 'is_free_joint', False):
                 return True
             if getattr(n, 'is_imu_site', False):
                 return True
@@ -6748,6 +6751,14 @@ class STLViewerWidget(QtWidgets.QWidget):
         # Initialize mouse drag state
         self.mouse_drag = MouseDragState(self.vtk_display)
 
+        # Left press position while the gesture still counts as a click (None once dragged)
+        self._click_press_pos = None
+
+        # Picker for selecting parts by clicking (restricted to part meshes)
+        self.part_picker = vtk.vtkCellPicker()
+        self.part_picker.SetTolerance(0.0005)
+        self.part_picker.PickFromListOn()
+
         # Install event filter for mouse events
         self.vtk_display.installEventFilter(self)
 
@@ -7018,6 +7029,7 @@ class STLViewerWidget(QtWidgets.QWidget):
                     if (event.button() == Qt.LeftButton and event.modifiers() & Qt.ShiftModifier) or \
                        event.button() == Qt.MiddleButton:
                         # Todo
+                        self._click_press_pos = None
                         self.mouse_drag.end_left_drag()
                         self.mouse_drag.start_middle_drag(event.pos())
                         return True
@@ -7025,12 +7037,16 @@ class STLViewerWidget(QtWidgets.QWidget):
                         # Todo
                         self.mouse_drag.end_middle_drag()
                         self.mouse_drag.start_left_drag(event.pos())
+                        self._click_press_pos = event.pos()
                         return True
 
             elif event.type() == QEvent.MouseButtonRelease:
                 if isinstance(event, QMouseEvent):
                     if event.button() == Qt.LeftButton:
                         self.mouse_drag.end_left_drag()
+                        if self._click_press_pos is not None:
+                            self._click_press_pos = None
+                            self._select_part_at(event.pos())
                         return True
                     elif event.button() == Qt.MiddleButton:
                         self.mouse_drag.end_middle_drag()
@@ -7039,6 +7055,12 @@ class STLViewerWidget(QtWidgets.QWidget):
             elif event.type() == QEvent.MouseMove:
                 if isinstance(event, QMouseEvent):
                     if self.mouse_drag.left_button_pressed or self.mouse_drag.middle_button_pressed:
+                        # Beyond the drag threshold this is a camera drag, not a click
+                        if self._click_press_pos is not None and \
+                           (event.pos() - self._click_press_pos).manhattanLength() >= \
+                           QtWidgets.QApplication.startDragDistance():
+                            self._click_press_pos = None
+
                         dx, dy = self.mouse_drag.update_pos(event.pos())
 
                         if self.mouse_drag.middle_button_pressed:
@@ -7054,11 +7076,47 @@ class STLViewerWidget(QtWidgets.QWidget):
             elif event.type() == QEvent.Wheel:
                 delta_y = event.angleDelta().y()
                 # Use CameraController for zooming
-                self.camera_controller.zoom(delta_y)
-                self.render_to_image()
+                if delta_y != 0:
+                    self.camera_controller.zoom(delta_y)
+                    self.render_to_image()
                 return True
 
         return super().eventFilter(obj, event)
+
+    def _pick_node_at(self, pos):
+        """Return the node whose visible mesh is frontmost at pos (vtk_display coords), or None"""
+        # The rendered image is shown unscaled and centered in the QLabel
+        win_width, win_height = self.render_window.GetSize()
+        x = pos.x() - (self.vtk_display.width() - win_width) / 2.0
+        y = pos.y() - (self.vtk_display.height() - win_height) / 2.0
+        if not (0 <= x < win_width and 0 <= y < win_height):
+            return None
+
+        self.part_picker.InitializePickList()
+        for actor in self.stl_actors.values():
+            if actor.GetVisibility():
+                self.part_picker.AddPickList(actor)
+
+        # VTK display coordinates have their origin at the bottom-left
+        self.part_picker.Pick(x, win_height - 1 - y, 0, self.renderer)
+        picked_actor = self.part_picker.GetActor()
+        if picked_actor is None:
+            return None
+
+        for node, actor in self.stl_actors.items():
+            if actor == picked_actor:
+                return node
+        return None
+
+    def _select_part_at(self, pos):
+        """Blink the clicked part and focus its node in the node view"""
+        node = self._pick_node_at(pos)
+        if node is None:
+            return
+
+        self.highlight_node(node)
+        if getattr(self, 'graph', None):
+            self.graph.focus_node(node)
 
     def highlight_node(self, node):
         """nodetextdisplaytext、text"""
@@ -7100,7 +7158,7 @@ class STLViewerWidget(QtWidgets.QWidget):
 
         if self.highlight_state:
             # Color
-            actor.GetProperty().SetColor(*self.original_color)
+            self._restore_highlighted_color(actor)
         else:
             # Get hex RGB - RGB
             if hasattr(self, 'graph') and hasattr(self.graph, 'highlight_color'):
@@ -7114,14 +7172,19 @@ class STLViewerWidget(QtWidgets.QWidget):
         self.highlight_state = not self.highlight_state
         self.render_to_image()
 
+    def _restore_highlighted_color(self, actor):
+        """Restore the node color, which may have been changed while the part was blinking"""
+        color = getattr(self.highlighted_node, 'node_color', None) or self.original_color
+        if color:
+            actor.GetProperty().SetColor(*color[:3])
+
     def clear_highlight(self):
         """text"""
         self.highlight_timer.stop()
 
         if self.highlighted_node and self.highlighted_node in self.stl_actors:
             actor = self.stl_actors[self.highlighted_node]
-            if self.original_color:
-                actor.GetProperty().SetColor(*self.original_color)
+            self._restore_highlighted_color(actor)
             self.render_to_image()
 
         self.highlighted_node = None
@@ -9873,6 +9936,19 @@ class CustomNodeGraph(NodeGraph):
                 if self.stl_viewer:
                     self.stl_viewer.clear_highlight()
 
+    def focus_node(self, node):
+        """Select only the given node, center the node view on it and give it keyboard focus"""
+        for selected in self.selected_nodes():
+            if selected != node:
+                selected.set_selected(False)
+        node.set_selected(True)
+
+        # The caller already highlighted the part; keep the selection monitor from restarting it
+        self.last_selected_node = node
+
+        self.center_on([node])
+        self._viewer.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+
     def custom_mouse_press(self, event):
         """texteventtext"""
         try:
@@ -12045,7 +12121,8 @@ class CustomNodeGraph(NodeGraph):
                 self.inspector_window.raise_()
                 self.inspector_window.activateWindow()
 
-                # Stop TODO
+                # Stop blinking, and keep the selection monitor from restarting it
+                self.last_selected_node = node
                 if self.stl_viewer:
                     self.stl_viewer.clear_highlight()
 
@@ -12349,6 +12426,10 @@ class CustomNodeGraph(NodeGraph):
         # Todo
         if hasattr(node, 'is_mesh_reversed'):
             ET.SubElement(node_elem, "is_mesh_reversed").text = str(node.is_mesh_reversed)
+        # Visual mesh scale (a negative component means a mirrored mesh); omitted when default
+        mesh_scale = getattr(node, 'mesh_scale', None)
+        if mesh_scale and list(mesh_scale) != [1.0, 1.0, 1.0]:
+            ET.SubElement(node_elem, "mesh_scale").text = ' '.join(str(v) for v in mesh_scale)
         if hasattr(node, 'mesh_original_color') and node.mesh_original_color:
             color_str = ' '.join(str(c) for c in node.mesh_original_color)
             ET.SubElement(node_elem, "mesh_original_color").text = color_str
@@ -12722,6 +12803,10 @@ class CustomNodeGraph(NodeGraph):
                     is_mesh_reversed_elem = node_elem.find("is_mesh_reversed")
                     if is_mesh_reversed_elem is not None:
                         base_link_sub_node.is_mesh_reversed = is_mesh_reversed_elem.text.lower() == 'true'
+
+                    mesh_scale_elem = node_elem.find("mesh_scale")
+                    if mesh_scale_elem is not None and mesh_scale_elem.text:
+                        base_link_sub_node.mesh_scale = [float(v) for v in mesh_scale_elem.text.split()]
                     
                     mesh_original_color_elem = node_elem.find("mesh_original_color")
                     if mesh_original_color_elem is not None:
@@ -13067,6 +13152,10 @@ class CustomNodeGraph(NodeGraph):
             is_mesh_reversed_elem = node_elem.find("is_mesh_reversed")
             if is_mesh_reversed_elem is not None:
                 node.is_mesh_reversed = is_mesh_reversed_elem.text.lower() == 'true'
+
+            mesh_scale_elem = node_elem.find("mesh_scale")
+            if mesh_scale_elem is not None and mesh_scale_elem.text:
+                node.mesh_scale = [float(v) for v in mesh_scale_elem.text.split()]
             
             mesh_original_color_elem = node_elem.find("mesh_original_color")
             if mesh_original_color_elem is not None:
@@ -13084,6 +13173,15 @@ class CustomNodeGraph(NodeGraph):
             hide_mesh_elem = node_elem.find("hide_mesh")
             if hide_mesh_elem is not None:
                 node.hide_mesh = hide_mesh_elem.text.lower() == 'true'
+
+            # Migration: "Passive" (no actuator) was replaced by the Free checkbox.
+            # Free joints export joint_stiffness as a spring, which Passive ignored.
+            # Fixed (3) is excluded because Fixed + Free means a ball joint.
+            is_passive_elem = node_elem.find("is_passive")
+            if is_passive_elem is not None and (is_passive_elem.text or '').lower() == 'true' \
+                    and node.rotation_axis in (0, 1, 2, 5) and not node.is_free_joint:
+                node.is_free_joint = True
+                node.joint_stiffness = 0.0
 
             is_imu_site_elem = node_elem.find("is_imu_site")
             if is_imu_site_elem is not None:
@@ -13201,6 +13299,9 @@ class CustomNodeGraph(NodeGraph):
                 node.cumulative_coords = []
                 node.output_count = 0
                 
+                # Map saved port names to new ones (filtering empty points shifts port numbers)
+                port_remap = {}
+
                 # Point
                 import re
                 for point_index, point_elem in enumerate(points, 1):
@@ -13245,6 +13346,9 @@ class CustomNodeGraph(NodeGraph):
                     # Todo
                     if is_connected or not is_empty_point:
                         node.points.append(point)
+                        new_port_name = f'out_{len(node.points)}'
+                        if new_port_name != port_name:
+                            port_remap[port_name] = new_port_name
                     else:
                         print(f"Filtered out empty point '{point_name}' from node '{node.name()}' (not connected, port: {port_name})")
                 
@@ -13275,6 +13379,11 @@ class CustomNodeGraph(NodeGraph):
                         node.points = node.points[:actual_port_count]
                     # Update output_count
                     node.output_count = actual_port_count
+
+                # Keep the remap so load_project can restore connections saved with the old port names
+                node._load_port_remap = port_remap
+                if port_remap:
+                    print(f"Port remap for node '{node.name()}': {port_remap}")
             
             # Base_link if existing base_link
             if node_name == 'base_link' and existing_base_link:
@@ -14138,12 +14247,18 @@ class CustomNodeGraph(NodeGraph):
                 to_node = nodes_dict.get(conn.find("to_node").text)
                 
                 if from_node and to_node:
-                    from_port = from_node.get_output(conn.find("from_port").text)
+                    from_port_name = conn.find("from_port").text
+                    # Follow port renumbering caused by empty point filtering
+                    from_port_name = getattr(from_node, '_load_port_remap', {}).get(from_port_name, from_port_name)
+                    from_port = from_node.get_output(from_port_name)
                     to_port = to_node.get_input(conn.find("to_port").text)
                     
                     if from_port and to_port:
                         self.connect_ports(from_port, to_port)
                         connection_count += 1
+                    else:
+                        print(f"Warning: Failed to restore connection {from_node.name()}.{from_port_name} -> "
+                              f"{to_node.name()}.{conn.find('to_port').text} (port not found)")
 
             # Update position view
             print("\nRecalculating positions...")
@@ -15726,6 +15841,8 @@ class CustomNodeGraph(NodeGraph):
                     r_node.massless_decoration = l_node.massless_decoration
                 if hasattr(l_node, 'hide_mesh'):
                     r_node.hide_mesh = l_node.hide_mesh
+                if hasattr(l_node, 'is_free_joint'):
+                    r_node.is_free_joint = l_node.is_free_joint
 
                 # Apply existing r_
                 if l_name in existing_r_collider_settings:
@@ -17270,19 +17387,17 @@ class CustomNodeGraph(NodeGraph):
                             # Y
                             if hasattr(mesh, 'vertices'):
                                 mesh.vertices[:, 1] = -mesh.vertices[:, 1]
-                            # Y
-                            if hasattr(mesh, 'vertex_normals') and mesh.vertex_normals is not None:
-                                # Create if read-only
-                                if not mesh.vertex_normals.flags.writeable:
-                                    mesh.vertex_normals = mesh.vertex_normals.copy()
-                                mesh.vertex_normals[:, 1] = -mesh.vertex_normals[:, 1]
-                            # Todo
+                            # Flip the winding; trimesh recomputes the normals from it
+                            # (its cached vertex_normals are read-only)
                             if hasattr(mesh, 'faces'):
                                 mesh.faces = np.flip(mesh.faces, axis=1)
                             print(f"  Mirrored mesh along Y-axis for node '{node.name()}' (mesh_scale Y: {mesh_scale[1]})")
 
                         # Generate obj change .obj
-                        mesh_filename = os.path.splitext(original_filename)[0] + '.obj'
+                        # A mirrored mesh needs its own file: the same source is often
+                        # used unmirrored on the other side of the robot
+                        mirror_suffix = '_mirror' if needs_y_mirror else ''
+                        mesh_filename = os.path.splitext(original_filename)[0] + mirror_suffix + '.obj'
                         dest_mesh_path = os.path.join(assets_dir, mesh_filename)
 
                         # Mujoco obj mujoco
