@@ -21,6 +21,7 @@ pip install pycollada
 pip install xacrodoc
 """
 
+import functools
 import vtk
 from vtk.util.numpy_support import vtk_to_numpy
 import numpy as np
@@ -31,6 +32,30 @@ import os
 import math
 import xml.etree.ElementTree as ET
 import subprocess
+
+
+def bulk_load(func):
+    """Run func(graph, ...) as one bulk load.
+
+    Per-connection position recalculation and intermediate 3D renders are skipped
+    while it runs (each costs O(nodes), so a load would be O(nodes^2)). func must
+    call recalculate_all_positions() itself. Nested calls are allowed, and the
+    view is rendered once when the outermost call ends, even after an error.
+    """
+    @functools.wraps(func)
+    def wrapper(graph, *args, **kwargs):
+        viewer = getattr(graph, 'stl_viewer', None)
+        graph._bulk_load_depth += 1
+        if viewer:
+            viewer.render_suspended = True
+        try:
+            return func(graph, *args, **kwargs)
+        finally:
+            graph._bulk_load_depth -= 1
+            if graph._bulk_load_depth == 0 and viewer:
+                viewer.render_suspended = False
+                viewer.render_to_image()
+    return wrapper
 
 
 # ============================================================================

@@ -34,6 +34,7 @@ from PySide6 import QtWidgets, QtCore, QtGui
 
 # Import utilities from urdf_kitchen_utils
 from urdf_kitchen_utils import (
+    bulk_load,
     ConversionUtils,
     resolve_ros_find_syntax,
     resolve_file_path_aggressive,
@@ -6283,6 +6284,17 @@ def import_urdf(graph):
 
 def import_mjcf(graph):
         """Import MJCF file"""
+        message = _import_mjcf(graph)
+        if not message:
+            return False
+        # Shown after the bulk load so that the finished 3D view is already visible
+        QtWidgets.QMessageBox.information(graph.widget, "MJCF Import Complete", message)
+        return True
+
+
+@bulk_load
+def _import_mjcf(graph):
+        """Create the nodes for an MJCF file. Return the completion message, or False"""
         try:
             model_dir = os.path.abspath("./model_source")
             try:
@@ -6741,6 +6753,7 @@ def import_mjcf(graph):
                         visual_node.stl_file = visual_data['mesh']
                         visual_node.node_color = visual_data['color']
                         visual_node.mass_value = 0.0  # Visual only, so mass is 0
+                        visual_node.rotation_axis = 3  # Fixed joint
                         visual_node.mesh_scale = visual_data.get('scale', [1.0, 1.0, 1.0])  # Set mesh scale
 
                         if mjcf_parser.verbose:
@@ -6846,6 +6859,7 @@ def import_mjcf(graph):
                     visual_node.stl_file = visual_data['mesh']
                     visual_node.node_color = visual_data['color']
                     visual_node.mass_value = 0.0
+                    visual_node.rotation_axis = 3  # Fixed joint
                     visual_node.mesh_scale = visual_data.get('scale', [1.0, 1.0, 1.0])  # Set mesh scale
 
                     visual_rpy = ConversionUtils.quat_to_rpy(visual_data['quat'])
@@ -7845,17 +7859,10 @@ def import_mjcf(graph):
 
             # Recalculate positions (after closed-loop joint node creation)
             print("\nRecalculating positions...")
-            QtCore.QTimer.singleShot(100, graph.recalculate_all_positions)
-            
-            # Apply colors to all nodes in 3D view after STL loading completes
-            # Use timer to apply colors after STL loading finishes
-            def apply_colors_after_stl_load():
-                if graph.stl_viewer:
-                    print("\nApplying colors to 3D view after MJCF import...")
-                    graph._apply_colors_to_all_nodes()
-            
-            # Add small delay to wait for STL loading to complete
-            QtCore.QTimer.singleShot(500, apply_colors_after_stl_load)
+            graph.recalculate_all_positions()
+            if graph.stl_viewer:
+                graph.stl_viewer.reset_view_to_fit()
+                graph._apply_colors_to_all_nodes()
 
             # Clean up temporary directory (for ZIP files)
             # Note: Mesh files are already loaded into nodes, so temp files can be deleted
@@ -7882,14 +7889,13 @@ def import_mjcf(graph):
                 if len(import_warnings) > max_shown:
                     message += f"\n... and {len(import_warnings) - max_shown} more"
                 print(message)
-            QtWidgets.QMessageBox.information(graph.widget, "MJCF Import Complete", message)
 
             # Update UI Name: field
             if hasattr(graph, 'name_input') and graph.name_input:
                 graph.name_input.setText(graph.robot_name)
                 print(f"Updated Name field to: {graph.robot_name}")
 
-            return True
+            return message
 
         except Exception as e:
             print(f"Error importing MJCF: {str(e)}")

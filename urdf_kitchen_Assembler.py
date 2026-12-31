@@ -33,10 +33,10 @@ from PySide6.QtCore import QPointF, QTimer, Qt, QFileSystemWatcher
 from PySide6.QtGui import QDoubleValidator, QIntValidator, QPalette, QColor, QImage, QPixmap
 from PySide6.QtNetwork import QLocalSocket
 import os
+import re
 import xml.etree.ElementTree as ET
 import base64
 import copy
-import functools
 import shutil
 import datetime
 import tempfile
@@ -55,6 +55,7 @@ except ImportError:
 
 # Import URDF Kitchen utilities for M4 Mac compatibility
 from urdf_kitchen_utils import (
+    bulk_load,
     OffscreenRenderer, CameraController, MouseDragState,
     setup_signal_handlers, setup_signal_processing_timer, setup_dark_theme,
     load_mesh_to_polydata, save_polydata_to_mesh,
@@ -6664,30 +6665,6 @@ class CircularProgressBar(QtWidgets.QWidget):
         font.setBold(True)
         painter.setFont(font)
         painter.drawText(10, 10, 80, 80, QtCore.Qt.AlignmentFlag.AlignCenter, f"{int(self.value)}%")
-
-
-def bulk_load(func):
-    """Run func(graph, ...) as one bulk load.
-
-    Per-connection position recalculation and intermediate 3D renders are skipped
-    while it runs (each costs O(nodes), so a load would be O(nodes^2)). func must
-    call recalculate_all_positions() itself. Nested calls are allowed, and the
-    view is rendered once when the outermost call ends, even after an error.
-    """
-    @functools.wraps(func)
-    def wrapper(graph, *args, **kwargs):
-        viewer = getattr(graph, 'stl_viewer', None)
-        graph._bulk_load_depth += 1
-        if viewer:
-            viewer.render_suspended = True
-        try:
-            return func(graph, *args, **kwargs)
-        finally:
-            graph._bulk_load_depth -= 1
-            if graph._bulk_load_depth == 0 and viewer:
-                viewer.render_suspended = False
-                viewer.render_to_image()
-    return wrapper
 
 
 class STLViewerWidget(QtWidgets.QWidget):
@@ -14256,6 +14233,17 @@ class CustomNodeGraph(NodeGraph):
                     if from_port and to_port:
                         self.connect_ports(from_port, to_port)
                         connection_count += 1
+
+                        # Migration: older MJCF imports left the root body's extra visuals
+                        # with the default X joint instead of Fixed
+                        point_index = from_node.output_ports().index(from_port)
+                        points = getattr(from_node, 'points', [])
+                        if (point_index < len(points)
+                                and re.fullmatch(r'visual_\d+_attachment', points[point_index].get('name') or '')
+                                and getattr(to_node, 'rotation_axis', None) == 0
+                                and not getattr(to_node, 'mass_value', 0.0)):
+                            to_node.rotation_axis = 3
+                            print(f"Set visual node '{to_node.name()}' to Fixed")
                     else:
                         print(f"Warning: Failed to restore connection {from_node.name()}.{from_port_name} -> "
                               f"{to_node.name()}.{conn.find('to_port').text} (port not found)")
@@ -17918,7 +17906,8 @@ class CustomNodeGraph(NodeGraph):
             # Default class
             f.write('    <!-- text：group=1(text) -->\n')
             f.write('    <default class="visual">\n')
-            f.write('      <geom contype="0" conaffinity="0" group="1"/>\n')
+            # density 0: visual meshes must not add mass to bodies without <inertial>
+            f.write('      <geom contype="0" conaffinity="0" group="1" density="0"/>\n')
             f.write('    </default>\n')
             
             f.write('  </default>\n\n')
