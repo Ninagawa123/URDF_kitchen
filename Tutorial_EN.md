@@ -23,7 +23,7 @@ Tested on Python 3.11; may work on newer versions.
 Set up a Python virtual environment and install the following libraries:  
   
 ```  
-pip install numpy PySide6 vtk NodeGraphQt trimesh pycollada networkx xacrodoc gmsh  
+pip install numpy PySide6 vtk NodeGraphQt trimesh pycollada networkx xacrodoc
 ```  
   
 Navigate to the directory containing the six files (urdf_kitchen_Launcher.py, urdf_kitchen_MeshSourcer.py, urdf_kitchen_PartsEditor.py, urdf_kitchen_Assembler.py, urdf_kitchen_Importer.py, urdf_kitchen_utils.py) and run:  
@@ -159,9 +159,7 @@ Use this when you need to adjust the mesh origin coordinates or swap coordinate 
   
 With the Target Marker Position checkbox enabled, use the arrow keys to move the purple marker that sets the new origin. The marker moves in 10 mm increments relative to the screen, 1 mm with Shift held, and 0.1 mm with Ctrl held. You can also type coordinates directly into the input fields.  
 Rotate the 3D view with A/S/D/W and move the marker to the desired origin position.  
-
-- **Scale** : Set the mesh scale to 1000x (0.001).    
-- **Rotation** : Rotate the mesh itself.  
+  
 - **Reset Marker** : Resets the marker position to 0, 0, 0.  
 - **Set Front as X** : Reassigns the coordinate axes so that the current front-facing direction in the 3D view becomes the X axis.  
 - **Save** : Saves the mesh with the current axis orientation and marker position as the new origin.  
@@ -331,8 +329,7 @@ The borders between panels can be dragged to resize them.
   
 Here are a few buttons to start with:  
   
-- **Add Node** : Creates a new node.
-- **Add Coincident** : Creates a node for a closed-link connection point.
+- **Add Node** : Creates a new node.  
 - **Delete Node** : Deletes the selected node.  
 - **Recalc Positions** : Recalculates unit display positions in the 3D view.  
   
@@ -366,8 +363,6 @@ Example: Connect base_link's out port to c_waist's in port.
          Connect c_chest's out_1 port to c_head's in port.  
          Connect c_chest's out_2 port to l_shoulder's in port.  
 ```  
-  
-To create a **closed link**, connect the two out ports of the nodes you want to join to the two in ports of a Coincident node.  
   
 ### 3-4. Node Inspector: Working with Out Ports  
   
@@ -538,7 +533,9 @@ Example: Uncheck the Colliders checkbox for the following nodes:
 You can automatically create the right side by mirroring the left-side node data.  
 Connections and node panel positions are also automatically arranged based on the left side.  
   
-- **Build r_ from l_** : Click this button to perform the automatic right-side assembly.  
+- **Build r_ from l_** : Click this button and choose what to do. You can select both.  
+  - **Add missing parts** : Creates and connects the right-side parts that do not exist yet. Existing right-side parts are not changed.  
+  - **Overwrite r_ parameters with mirrored l_ parameters** : Overwrites existing right-side parts with the mirrored parameters and colliders of the left side. Their mesh, joint direction (Reverse) and which side has the motor are kept.  
   
 This completes the model.  
 Any unconnected node panels are displayed in gray — connect them to the appropriate parent node.  

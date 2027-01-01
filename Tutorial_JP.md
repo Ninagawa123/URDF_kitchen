@@ -21,7 +21,7 @@ Python3.11で動作します。(おそらく3.11以上であれば動作しま�
 Pythonの仮想環境を準備し、以下の必要なライブラリをインストールしてください。  
   
 ```  
-pip install numpy PySide6 vtk NodeGraphQt trimesh pycollada networkx xacrodoc gmsh  
+pip install numpy PySide6 vtk NodeGraphQt trimesh pycollada networkx xacrodoc  
 ```  
   
 6つのPythonファイル(urdf_kitchen_Launcher.py, urdf_kitchen_MeshSourcer.py, urdf_kitchen_PartsEditor.py, urdf_kitchen_Assembler.py, urdf_kitchen_Importer.py, urdf_kitchen_utils.py)を格納したディレクトリに移動し、下記を実行してください。  
@@ -157,9 +157,7 @@ MESHの原点座標の調整や座標軸の入れ替えが必要な場合に使�
   
 Target Marker Position にチェックを入れた状態でカーソルキーを押すことで、原点を設定するための紫色のマーカーを操作できます。マーカーは画面に対して上下左右に10mmずつ移動し、Shiftを押しながらで1mmずつ、 Ctrlを押しながらで0.1mmずつ移動します。またインプットフィールドに数値を直接入力することでも座標を設定できます。  
 A/S/D/Wキーで3Dビューを回転させ、新しい原点座標にマーカーを移動してください。  
-
-- **Scaler** : MESHを1000倍、0.001にします。  
-- **Rotation** : MESH自体を回転します。  
+  
 - **Reset Marker** : マーカーの座標を0,0,0にリセットします。  
 - **Set Front as X** : 現在の3Dビューの正面をX座標として座標軸を再設定します。  
 - **Save** : 現在の座標軸とマーカー位置を原点としてMESHを保存します。  
@@ -330,8 +328,7 @@ LauncherのAssemblerボタンを押すとウィンドウが開きます。
   
 最初に幾つかのボタンについて説明します。  
   
-- **Add Node** : 新しいノードを作成します。
-- **Add Coincident** : 閉リンク結合点用のノードを作成します。  
+- **Add Node** : 新しいノードを作成します。  
 - **Delete Node** : 選択したノードを削除します。  
 - **Recalc Positions** : 3Dビュー上のユニットの表示位置を再計算します。  
   
@@ -365,8 +362,6 @@ LauncherのAssemblerボタンを押すとウィンドウが開きます。
 　　c_chestのout_1ポートを、c_headのinポートに接続します。  
 　　c_chestのout_2ポートを、l_shoulderのinポートに接続します。  
 ```  
-  
-**閉リンク** を作成する場合は、結合したいノードのoutポート2つを、Coincidentノードの2つのinに繋いでください。Coincidentノードはリンクの要素を持たず、座標点としてMJCF出力時に機能します。（URDF出力では無視されます。）  
   
 ### 3-4.  Node Inspector: outポートの操作  
   
@@ -537,7 +532,9 @@ Primitiveのコライダーは前述のMesh Sourcerで設定します。
 左半身のノードデータをミラーにして右半身を自動作成できます。  
 また接続やノードパネルの位置についても左半身を参考に自動組み立てします。  
   
-- **Build r_ from l_** : ボタンを押すと、右半身の自動組み立て処理を行います。  
+- **Build r_ from l_** : ボタンを押すと、処理の内容を選ぶ画面が開きます。両方を選ぶこともできます。  
+  - **Add missing parts** : 右側に足りないパーツを作成して接続します。既存の右側のパーツは変更しません。  
+  - **Overwrite r_ parameters with mirrored l_ parameters** : 既存の右側のパーツを、左側をミラーにしたパラメータとコライダーで上書きします。メッシュ、関節の向き（Reverse）、どちら側にモーターがあるかは右側のまま残します。  
   
 これでモデルは完成となります。  
 未接続のノードパネルはグレーで表示されますので、適切な親ノードに接続してください。  

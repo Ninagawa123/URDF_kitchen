@@ -907,8 +907,6 @@ class InspectorWindow(QtWidgets.QWidget):
         self.current_node = None
         self.stl_viewer = stl_viewer
         self.port_widgets = []
-        self.mesh_sourcer_return_watcher = None
-        self.mesh_sourcer_return_path = None
 
         # Debounce timer for color input fields
         self.color_update_timer = QTimer()
@@ -2155,11 +2153,16 @@ class InspectorWindow(QtWidgets.QWidget):
                 'mesh': None,
                 'mesh_scale': [1.0, 1.0, 1.0]
             }
-            self.update_collider_rows(self.current_node)
-            return
-        if 0 <= index < len(self.current_node.colliders):
+        elif 0 <= index < len(self.current_node.colliders):
             self.current_node.colliders.pop(index)
-            self.update_collider_rows(self.current_node)
+        else:
+            return
+        self.update_collider_rows(self.current_node)
+
+        # Refresh collider display
+        if self.stl_viewer:
+            self.stl_viewer.refresh_collider_for_node(self.current_node)
+            self.stl_viewer.render_to_image()
     
     def add_collider_row(self):
         """Add a new collider row"""
@@ -2362,73 +2365,6 @@ class InspectorWindow(QtWidgets.QWidget):
             if self.stl_viewer:
                 self.stl_viewer.refresh_collider_display()
     
-    def _on_mesh_sourcer_return_file_changed(self, path):
-        """Handle Return Mesh file written by MeshSourcer."""
-        if not path or path != getattr(self, 'mesh_sourcer_return_path', None):
-            return
-        try:
-            if not os.path.exists(path):
-                return
-            with open(path, 'r') as f:
-                payload = json.load(f)
-            node_name = payload.get('node_name')
-            mesh_path = payload.get('mesh_path')
-            collider_index = payload.get('collider_index', 0)
-            collider = payload.get('collider')
-            if not node_name or not mesh_path:
-                return
-            # Find node by name
-            node = None
-            if hasattr(self, 'graph') and self.graph:
-                for n in self.graph.all_nodes():
-                    if hasattr(n, 'name') and n.name() == node_name:
-                        node = n
-                        break
-            if not node:
-                return
-            # Update mesh path and load mesh (same as Import Mesh)
-            node.stl_file = mesh_path
-            if self.stl_viewer:
-                self.stl_viewer.load_stl_for_node(node)
-                self.stl_viewer.render_to_image()
-            # Update collider
-            if collider is not None and hasattr(node, 'colliders'):
-                while len(node.colliders) <= collider_index:
-                    node.colliders.append({
-                        'type': None, 'enabled': False, 'data': None, 'mesh': None,
-                        'mesh_scale': [1.0, 1.0, 1.0], 'position': [0.0, 0.0, 0.0],
-                        'rotation': [0.0, 0.0, 0.0]
-                    })
-                node.colliders[collider_index] = collider
-            # Refresh Inspector (same as Import Mesh flow)
-            if self.current_node is node:
-                self.update_info(node)
-                self.update_collider_rows(node)
-                if self.stl_viewer:
-                    self.stl_viewer.refresh_collider_display()
-                    self.stl_viewer.render_to_image()
-            else:
-                if self.stl_viewer and node in getattr(self.stl_viewer, 'stl_actors', {}):
-                    self.stl_viewer.load_stl_for_node(node)
-                    self.stl_viewer.refresh_collider_display()
-                    self.stl_viewer.render_to_image()
-            # Recalculate positions (same as Import Mesh)
-            if hasattr(self, 'graph') and self.graph:
-                self.graph.recalculate_all_positions()
-            # Cleanup
-            if self.mesh_sourcer_return_watcher:
-                self.mesh_sourcer_return_watcher.removePath(path)
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            self.mesh_sourcer_return_path = None
-            print(f"Returned mesh and collider from MeshSourcer to node: {node_name}")
-        except Exception as e:
-            print(f"Error processing MeshSourcer return: {e}")
-            import traceback
-            traceback.print_exc()
-
     def open_mesh_sourcer_for_row(self, collider_index):
         """Open MeshSourcer with the node's mesh file and collider/XML info.
         If the collider row has its own mesh file, use that; otherwise use the node's main mesh.
@@ -2495,11 +2431,8 @@ class InspectorWindow(QtWidgets.QWidget):
             node_name = self.current_node.name() if hasattr(self.current_node, 'name') else ''
             cmd_args.extend([return_path, node_name, str(collider_index)])
 
-            if self.mesh_sourcer_return_watcher is None:
-                self.mesh_sourcer_return_watcher = QFileSystemWatcher()
-                self.mesh_sourcer_return_watcher.fileChanged.connect(self._on_mesh_sourcer_return_file_changed)
-            self.mesh_sourcer_return_watcher.addPath(return_path)
-            self.mesh_sourcer_return_path = return_path
+            # The graph handles the result because this window may be closed by then
+            self.graph.watch_mesh_sourcer_return(return_path)
 
             subprocess.Popen(cmd_args)
             print(f"Launched MeshSourcer with: {mesh_file}")
@@ -9842,6 +9775,42 @@ class ClosedLoopInspectorWindow(QtWidgets.QWidget):
             # Todo
             super(ClosedLoopInspectorWindow, self).keyPressEvent(event)
 
+class BuildRightSideDialog(QtWidgets.QDialog):
+    """Asks what Build r_ from l_ should do"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Build r_ from l_")
+        self.setModal(True)
+
+        self.add_missing_check = QtWidgets.QCheckBox("Add missing parts")
+        self.add_missing_check.setChecked(True)
+        self.overwrite_check = QtWidgets.QCheckBox("Overwrite r_ parameters with mirrored l_ parameters")
+        note = QtWidgets.QLabel(
+            "Colliders are replaced with mirrored copies too.\n"
+            "Existing r_ parts keep their mesh, joint direction (Reverse)\n"
+            "and which side has the motor.")
+        note.setContentsMargins(24, 0, 0, 0)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.build_button = buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        self.build_button.setText("Build")
+        for check_box in (self.add_missing_check, self.overwrite_check):
+            check_box.toggled.connect(self._update_build_button)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(self.add_missing_check)
+        layout.addWidget(self.overwrite_check)
+        layout.addWidget(note)
+        layout.addSpacing(8)
+        layout.addWidget(buttons)
+
+    def _update_build_button(self):
+        self.build_button.setEnabled(self.add_missing_check.isChecked() or self.overwrite_check.isChecked())
+
+
 class GearInspectorWindow(QtWidgets.QDialog):
     """Settings of a GearNode. Changes are stored immediately."""
 
@@ -10034,6 +10003,9 @@ class CustomNodeGraph(NodeGraph):
         # Initialize TODO
         self.inspector_window = InspectorWindow(stl_viewer=self.stl_viewer)
 
+        # Watches files written by MeshSourcer (created on first use)
+        self.mesh_sourcer_return_watcher = None
+
         # Set timer
         self.last_selected_node = None
         self.selection_monitor_timer = QTimer()
@@ -10042,6 +10014,72 @@ class CustomNodeGraph(NodeGraph):
 
         # Initialize run
         QtCore.QTimer.singleShot(100, self.update_grid_display)
+
+    def watch_mesh_sourcer_return(self, path):
+        """Apply the mesh and collider once MeshSourcer writes them to path"""
+        if self.mesh_sourcer_return_watcher is None:
+            self.mesh_sourcer_return_watcher = QFileSystemWatcher()
+            self.mesh_sourcer_return_watcher.fileChanged.connect(self._on_mesh_sourcer_return_file_changed)
+        self.mesh_sourcer_return_watcher.addPath(path)
+
+    def _on_mesh_sourcer_return_file_changed(self, path):
+        """Handle Return Mesh file written by MeshSourcer."""
+        try:
+            if not os.path.exists(path):
+                return
+            with open(path, 'r') as f:
+                content = f.read()
+            try:
+                payload = json.loads(content)
+            except ValueError:
+                return  # Still being written; another change notification follows
+            node_name = payload.get('node_name')
+            mesh_path = payload.get('mesh_path')
+            collider_index = payload.get('collider_index', 0)
+            collider = payload.get('collider')
+            if not node_name or not mesh_path:
+                return
+            node = next((n for n in self.all_nodes() if n.name() == node_name), None)
+            if not node:
+                return
+
+            # Update collider
+            if collider is not None and hasattr(node, 'colliders'):
+                while len(node.colliders) <= collider_index:
+                    node.colliders.append({
+                        'type': None, 'enabled': False, 'data': None, 'mesh': None,
+                        'mesh_scale': [1.0, 1.0, 1.0], 'position': [0.0, 0.0, 0.0],
+                        'rotation': [0.0, 0.0, 0.0]
+                    })
+                node.colliders[collider_index] = collider
+
+            # Update mesh path and load mesh (same as Import Mesh)
+            node.stl_file = mesh_path
+            if self.stl_viewer:
+                self.stl_viewer.load_stl_for_node(node)
+                self.stl_viewer.apply_color_to_node(node)
+
+            # Refresh Inspector if it shows this node
+            inspector = self.inspector_window
+            if inspector is not None and inspector.current_node is node:
+                inspector.update_info(node)
+
+            # Colliders follow the node transform, so refresh them after the positions
+            self.recalculate_all_positions()
+            if self.stl_viewer:
+                self.stl_viewer.refresh_collider_for_node(node)
+                self.stl_viewer.render_to_image()
+
+            # Cleanup
+            self.mesh_sourcer_return_watcher.removePath(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            print(f"Returned mesh and collider from MeshSourcer to node: {node_name}")
+        except Exception as e:
+            print(f"Error processing MeshSourcer return: {e}")
+            traceback.print_exc()
 
     def _check_selection_change(self):
         """text"""
@@ -15653,11 +15691,43 @@ class CustomNodeGraph(NodeGraph):
         node.points[-1] = copy.deepcopy(point)
         return node.get_output(port_name)
 
+    def _mirrored_collider(self, collider, l_node):
+        """Return the collider of the left node mirrored across the XZ plane"""
+        mirrored = copy.deepcopy(collider)
+        # data.position / data.rotation are used as fallback
+        for values in (mirrored, mirrored.get('data')):
+            if not isinstance(values, dict):
+                continue
+            if values.get('position'):
+                x, y, z = values['position']
+                values['position'] = [x, 0.0 - y, z]
+            if values.get('rotation'):
+                roll, pitch, yaw = values['rotation']
+                values['rotation'] = [0.0 - roll, pitch, 0.0 - yaw]
+
+        if mirrored.get('mesh'):
+            # Relative paths start at the visual mesh, which can be elsewhere on the right side
+            mesh = mirrored['mesh']
+            if not os.path.isabs(mesh) and l_node.stl_file:
+                mesh = os.path.normpath(os.path.join(os.path.dirname(l_node.stl_file), mesh))
+            # Use the r_ mesh when it exists, otherwise mirror the l_ mesh
+            mesh_dir, mesh_name = os.path.split(mesh)
+            r_mesh_name = self._right_side_name(mesh_name)
+            r_mesh = os.path.join(mesh_dir, r_mesh_name) if r_mesh_name else None
+            if r_mesh and os.path.exists(r_mesh):
+                mesh = r_mesh
+            else:
+                scale = mirrored.get('mesh_scale') or [1.0, 1.0, 1.0]
+                mirrored['mesh_scale'] = [scale[0], -scale[1], scale[2]]
+            mirrored['mesh'] = mesh
+        return mirrored
+
     def _mirrored_parent_port(self, parent, l_port):
-        """Return the free output port of a center part where the right part belongs.
+        """Return the free output port of a center or right part for the mirrored child of l_port.
 
         Uses an existing point at the mirrored position (within 1 mm), otherwise adds one."""
-        point = self._mirrored_point(parent.points[parent.output_ports().index(l_port)])
+        l_parent = l_port.node()
+        point = self._mirrored_point(l_parent.points[l_parent.output_ports().index(l_port)])
 
         def distance(other, key):
             return max(abs(a - b) for a, b in zip(other.get(key, [0.0] * 3), point.get(key, [0.0] * 3)))
@@ -15670,8 +15740,11 @@ class CustomNodeGraph(NodeGraph):
             return parent.output_ports()[min(candidates)[1]]
         return self._output_port_for(parent, point)
 
-    def _connect_right_side(self, l_to_r_mapping, existing_r_state):
-        """Connect the rebuilt right nodes like the left ones. Returns a list of problems."""
+    def _connect_right_side(self, l_to_r_mapping, existing_r_state, built_r_nodes, absent_l_nodes):
+        """Connect the built right nodes like the left ones. Returns a list of problems.
+
+        Connections between right nodes that were not built stay as they are.
+        absent_l_nodes: left nodes whose right part is missing on purpose."""
         problems = []
 
         # Connections from left nodes
@@ -15681,7 +15754,11 @@ class CustomNodeGraph(NodeGraph):
                     target = target_port.node()
                     if isinstance(target, ConstraintNode):
                         continue  # See _mirror_constraints
+                    if target in absent_l_nodes:
+                        continue
                     r_target = l_to_r_mapping.get(target)
+                    if r_node not in built_r_nodes and r_target not in built_r_nodes:
+                        continue
                     if r_target is None:
                         # Child without l_ prefix: look for a matching right node
                         name = target.name()
@@ -15691,10 +15768,14 @@ class CustomNodeGraph(NodeGraph):
                     if r_input is None:
                         problems.append(f"'{target.name()}' (child of '{l_node.name()}') has no right side part")
                     elif not r_input.connected_ports():
-                        r_node.output_ports()[index].connect_to(r_input)
+                        port = (r_node.output_ports()[index] if r_node in built_r_nodes
+                                else self._mirrored_parent_port(r_node, l_port))
+                        port.connect_to(r_input)
 
         # Connections from center parts
         for l_node, r_node in l_to_r_mapping.items():
+            if r_node not in built_r_nodes:
+                continue
             r_input, l_input = r_node.get_input('in'), l_node.get_input('in')
             if r_input.connected_ports() or not l_input.connected_ports():
                 continue
@@ -15702,6 +15783,14 @@ class CustomNodeGraph(NodeGraph):
             parent = l_port.node()
             state = existing_r_state.get(r_node.name())
             port = state['parent_port'] if state else None
+            if parent in absent_l_nodes:
+                # Never hang a right part on the left side; keep what it was connected to
+                if port is not None and not port.connected_ports():
+                    port.connect_to(r_input)
+                else:
+                    problems.append(f"'{r_node.name()}' has no parent: "
+                                    f"'{self._right_side_name(parent.name())}' does not exist")
+                continue
             if port is None or port.node() is not parent or port.connected_ports():
                 port = self._mirrored_parent_port(parent, l_port) if hasattr(parent, 'points') else None
             if port is None:
@@ -15711,7 +15800,7 @@ class CustomNodeGraph(NodeGraph):
             print(f"  Connected {parent.name()}.{port.name()} -> {r_node.name()}")
 
         # Connections that only the existing right nodes had (gears, extra parts)
-        for r_node in l_to_r_mapping.values():
+        for r_node in built_r_nodes:
             state = existing_r_state.get(r_node.name())
             for index, point, target, input_name in (state['outputs'] if state else []):
                 target_input = target.get_input(input_name)
@@ -15719,8 +15808,10 @@ class CustomNodeGraph(NodeGraph):
                     self._output_port_for(r_node, point, index).connect_to(target_input)
         return problems
 
-    def _mirror_constraints(self, l_to_r_mapping):
-        """Create the right side copies of gears and coincident constraints. Returns a list of problems."""
+    def _mirror_constraints(self, l_to_r_mapping, built_r_nodes, absent_l_nodes, add_missing, overwrite_existing):
+        """Create or update the right side copies of gears and coincident constraints.
+
+        Returns a list of problems."""
         problems = []
         right_nodes = set(l_to_r_mapping.values())
         constraints = [node for node in self.all_nodes() if isinstance(node, ConstraintNode)]
@@ -15737,6 +15828,8 @@ class CustomNodeGraph(NodeGraph):
                 continue
             if any(node in right_nodes for node in ends.values()):
                 continue  # Links the left side to the right side: nothing to copy
+            if any(node in absent_l_nodes for node in ends.values()):
+                continue
 
             # Reuse the right side constraint if it exists, and complete it
             r_ends = {name: l_to_r_mapping.get(node, node) for name, node in ends.items()}
@@ -15748,7 +15841,10 @@ class CustomNodeGraph(NodeGraph):
                         and all(node in (None, r_ends[name]) for name, node in other_ends.items())):
                     r_constraint = other
                     break
-            if r_constraint is None:
+            is_new = r_constraint is None
+            if not (add_missing if is_new else overwrite_existing or add_missing):
+                continue
+            if is_new:
                 name = constraint.name()
                 r_name = self._right_side_name(name) or re.sub(r'_([lL])_', lambda m: '_r_' if m[1] == 'l' else '_R_',
                                                                name, count=1)
@@ -15759,31 +15855,43 @@ class CustomNodeGraph(NodeGraph):
                     name=r_name if r_name != name else f"{name}_r",
                     pos=[a + b - c for a, b, c in zip(constraint.pos(), r_end.pos(), l_end.pos())])
                 constraints.append(r_constraint)
-                if isinstance(constraint, GearNode):
-                    driver_sign = self._mirrored_joint_sign(ends['driver'], r_ends['driver'])
-                    follower_sign = self._mirrored_joint_sign(ends['follower'], r_ends['follower'])
-                    r_constraint.gear_ratio = constraint.gear_ratio * driver_sign * follower_sign
-                    r_constraint.gear_offset = constraint.gear_offset * follower_sign
                 print(f"  Created {r_constraint.name()} from {name}")
+            if isinstance(constraint, GearNode) and (is_new or overwrite_existing):
+                driver_sign = self._mirrored_joint_sign(ends['driver'], r_ends['driver'])
+                follower_sign = self._mirrored_joint_sign(ends['follower'], r_ends['follower'])
+                r_constraint.gear_ratio = constraint.gear_ratio * driver_sign * follower_sign
+                r_constraint.gear_offset = constraint.gear_offset * follower_sign
 
             for input_name, r_node in r_ends.items():
                 if r_constraint.connected_input_node(input_name) is not None:
                     continue
                 l_port = constraint.get_input(input_name).connected_ports()[0]
-                index = l_port.node().output_ports().index(l_port)
-                point = self._mirrored_point(l_port.node().points[index])
-                port = self._output_port_for(r_node, point, index if r_node in right_nodes else None)
+                if r_node in right_nodes and r_node not in built_r_nodes:
+                    port = self._mirrored_parent_port(r_node, l_port)
+                else:
+                    index = l_port.node().output_ports().index(l_port)
+                    point = self._mirrored_point(l_port.node().points[index])
+                    port = self._output_port_for(r_node, point, index if r_node in right_nodes else None)
                 port.connect_to(r_constraint.get_input(input_name))
             r_constraint.update_color_by_connection()
         return problems
 
+    def ask_build_r_from_l(self):
+        """Ask what to build, then build the right side"""
+        dialog = BuildRightSideDialog(self.widget)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.build_r_from_l(add_missing=dialog.add_missing_check.isChecked(),
+                                overwrite_existing=dialog.overwrite_check.isChecked())
+
     @bulk_load
-    def build_r_from_l(self):
+    def build_r_from_l(self, add_missing=True, overwrite_existing=True):
         """Build the right side (r_ / R_) from the left side (l_ / L_).
 
-        Right parts that exist are rebuilt in place and keep their mesh, colliders,
-        joint direction and extra connections. Missing right parts are created and
-        connected the same way as their left counterparts."""
+        add_missing: create the right parts and constraints that do not exist, connected
+            the same way as their left counterparts.
+        overwrite_existing: rebuild the right parts that exist, in place, with the mirrored
+            parameters and colliders of the left side. They keep their mesh, joint direction,
+            motor side and extra connections. If False, they are not changed."""
         print("Building right side (r_) from left side (l_)...")
 
         try:
@@ -15800,8 +15908,6 @@ class CustomNodeGraph(NodeGraph):
             # Existing l_ r_
             existing_r_nodes = {}
             # Save existing r_
-            existing_r_collider_settings = {}
-            # Save existing r_
             existing_r_mesh_settings = {}
             for corresponding_l_name in l_nodes:
                 node_name = self._right_side_name(corresponding_l_name)
@@ -15809,18 +15915,6 @@ class CustomNodeGraph(NodeGraph):
                 if node is not None:
                     existing_r_nodes[node_name] = node
                     print(f"Found existing right node: {node_name} (corresponds to {corresponding_l_name})")
-                    
-                    # Save r_
-                    collider_settings = {}
-                    # Save colliders
-                    if hasattr(node, 'colliders') and node.colliders:
-                        collider_settings['colliders'] = copy.deepcopy(node.colliders)
-
-                    if collider_settings:
-                        existing_r_collider_settings[corresponding_l_name] = collider_settings
-                        print(f"  Saved collider settings for {node_name}")
-                        if 'colliders' in collider_settings:
-                            print(f"    Saved {len(collider_settings['colliders'])} collider(s) in new format")
                     
                     # Save existing mesh
                     mesh_settings = {}
@@ -15855,10 +15949,20 @@ class CustomNodeGraph(NodeGraph):
                 if self._right_side_name(name) in existing_r_state and l_node.rotation_axis in (0, 2)]
             mirror_axis_direction = sum(direction_pairs) * 2 > len(direction_pairs)
 
-            # Remove existing
-            for r_node in existing_r_nodes.values():
-                print(f"Removing existing node: {r_node.name()}")
-                self.remove_node(r_node)
+            def has_collider(node):
+                return any(collider.get('type') for collider in node.colliders)
+
+            removed_collider_names = [
+                name for name, node in existing_r_nodes.items()
+                if overwrite_existing and has_collider(node)
+                and not any(has_collider(l_node) for l_name, l_node in l_nodes.items()
+                            if self._right_side_name(l_name) == name)]
+
+            # Remove the existing nodes that are rebuilt
+            if overwrite_existing:
+                for r_node in existing_r_nodes.values():
+                    print(f"Removing existing node: {r_node.name()}")
+                    self.remove_node(r_node)
 
             # Offset from a left node to its right node in the graph: follow the existing
             # pairs, or put the whole right side to the right of everything
@@ -15874,9 +15978,17 @@ class CustomNodeGraph(NodeGraph):
 
             # Create TODO
             l_to_r_mapping = {}
+            built_r_nodes = []
+            absent_l_nodes = []
             for l_name, l_node in l_nodes.items():
                 r_name = self._right_side_name(l_name)
                 r_state = existing_r_state.get(r_name)
+                if r_state and not overwrite_existing:
+                    l_to_r_mapping[l_node] = existing_r_nodes[r_name]
+                    continue
+                if not r_state and not add_missing:
+                    absent_l_nodes.append(l_node)
+                    continue
 
                 print(f"\nCreating {r_name} from {l_name}")
                 # Get __identifier__
@@ -15896,6 +16008,7 @@ class CustomNodeGraph(NodeGraph):
                 r_node = self.create_node(node_type, name=r_name, pos=r_pos)
 
                 l_to_r_mapping[l_node] = r_node
+                built_r_nodes.append(r_node)
 
                 # Todo
                 # R_
@@ -16136,6 +16249,8 @@ class CustomNodeGraph(NodeGraph):
                     r_node.massless_decoration = l_node.massless_decoration
                 if hasattr(l_node, 'hide_mesh'):
                     r_node.hide_mesh = l_node.hide_mesh
+                r_node.is_imu_site = getattr(l_node, 'is_imu_site', False)
+                r_node.is_camera_node = getattr(l_node, 'is_camera_node', False)
                 if hasattr(l_node, 'is_free_joint'):
                     r_node.is_free_joint = l_node.is_free_joint
                 # Only one side may have the motor (e.g. both shoulders on one gear pair)
@@ -16143,97 +16258,7 @@ class CustomNodeGraph(NodeGraph):
                     for attr, value in r_state['motor'].items():
                         setattr(r_node, attr, value)
 
-                # Apply existing r_
-                if l_name in existing_r_collider_settings:
-                    # Existing r_
-                    collider_settings = existing_r_collider_settings[l_name]
-                    print(f"  Applying existing r_ collider settings for {r_name}")
-
-                    # : colliders
-                    # Enable check type None type: None
-                    has_valid_colliders = (
-                        'colliders' in collider_settings and collider_settings['colliders'] and
-                        any(c.get('type') is not None for c in collider_settings['colliders'])
-                    )
-
-                    if has_valid_colliders:
-                        r_node.colliders = copy.deepcopy(collider_settings['colliders'])
-                        print(f"    Restored {len(r_node.colliders)} collider(s) from saved settings")
-                else:
-                    # Existing l_ l_ r_
-
-                    # L_ l_ r_ transform : colliders
-                    # Enable check type None type: None
-                    l_has_valid_colliders = (
-                        hasattr(l_node, 'colliders') and l_node.colliders and
-                        any(c.get('type') is not None for c in l_node.colliders)
-                    )
-
-                    if l_has_valid_colliders:
-                        r_node.colliders = copy.deepcopy(l_node.colliders)
-                        # Mirror each collider for left-right symmetry:
-                        #  - position: Y negated
-                        #  - rotation: roll (X) and yaw (Z) negated, pitch (Y) kept
-                        #  - mesh path: l_ -> r_
-                        for collider in r_node.colliders:
-                            # Mirror outer position/rotation
-                            if 'position' in collider and len(collider['position']) == 3:
-                                p = collider['position']
-                                collider['position'] = [p[0], -p[1], p[2]]
-                            if 'rotation' in collider and len(collider['rotation']) == 3:
-                                r = collider['rotation']
-                                collider['rotation'] = [-r[0], r[1], -r[2]]
-                            # Also mirror nested data.position / data.rotation (used as fallback)
-                            data = collider.get('data')
-                            if isinstance(data, dict):
-                                if 'position' in data and len(data['position']) == 3:
-                                    p = data['position']
-                                    data['position'] = [p[0], -p[1], p[2]]
-                                if 'rotation' in data and len(data['rotation']) == 3:
-                                    r = data['rotation']
-                                    data['rotation'] = [-r[0], r[1], -r[2]]
-                            # Use the r_ mesh when it exists, otherwise mirror the l_ mesh
-                            if collider.get('mesh'):
-                                mesh_dir, mesh_name = os.path.split(collider['mesh'])
-                                r_mesh_name = self._right_side_name(mesh_name)
-                                r_mesh = os.path.join(mesh_dir, r_mesh_name) if r_mesh_name else None
-                                if r_mesh and os.path.exists(r_mesh):
-                                    collider['mesh'] = r_mesh
-                                else:
-                                    scale = collider.get('mesh_scale') or [1.0, 1.0, 1.0]
-                                    collider['mesh_scale'] = [scale[0], -scale[1], scale[2]]
-                        print(f"  Copied and mirrored {len(r_node.colliders)} collider(s) from l_ node")
-
-                    # Apply Collider
-                    r_collider_found = False
-
-                    # _collider xml r_ stl _collider.xml
-                    if hasattr(r_node, 'stl_file') and r_node.stl_file:
-                        r_stl_path = r_node.stl_file
-                        if os.path.exists(r_stl_path):
-                            mesh_dir = os.path.dirname(r_stl_path)
-                            mesh_basename = os.path.splitext(os.path.basename(r_stl_path))[0]
-                            r_collider_xml_path = os.path.join(mesh_dir, f"{mesh_basename}_collider.xml")
-
-                            if os.path.exists(r_collider_xml_path):
-                                print(f"  Found r_ collider XML: {r_collider_xml_path}")
-                                # Collider xml collider xml
-                                if hasattr(self, 'inspector_window') and self.inspector_window:
-                                    collider_data = self.inspector_window.parse_collider_xml(r_collider_xml_path)
-                                    if collider_data:
-                                        # Update colliders list
-                                        r_node.colliders = [{
-                                            'type': 'primitive',
-                                            'enabled': True,
-                                            'data': collider_data,
-                                            'position': collider_data.get('position', [0.0, 0.0, 0.0]),
-                                            'rotation': collider_data.get('rotation', [0.0, 0.0, 0.0]),
-                                            'mesh': None,
-                                            'mesh_scale': [1.0, 1.0, 1.0]
-                                        }]
-                                        r_collider_found = True
-                                        print(f"  ✓ Attached r_ collider XML: {os.path.basename(r_collider_xml_path)}")
-                                        print(f"    Type: {collider_data.get('type', 'unknown')}")
+                r_node.colliders = [self._mirrored_collider(collider, l_node) for collider in l_node.colliders]
 
                 # Y
                 if hasattr(l_node, 'points') and hasattr(r_node, 'points'):
@@ -16282,7 +16307,7 @@ class CustomNodeGraph(NodeGraph):
 
                 print(f"  Created {r_name} successfully")
 
-            problems = self._connect_right_side(l_to_r_mapping, existing_r_state)
+            problems = self._connect_right_side(l_to_r_mapping, existing_r_state, built_r_nodes, absent_l_nodes)
 
             # Keep the place of existing nodes; put new ones relative to their parent
             def offset_of(l_node):
@@ -16293,10 +16318,13 @@ class CustomNodeGraph(NodeGraph):
                 return offset_of(l_parent) if l_parent in l_to_r_mapping else default_offset
 
             for l_node, r_node in l_to_r_mapping.items():
+                if r_node not in built_r_nodes:
+                    continue
                 offset = offset_of(l_node)
                 r_node.set_pos(l_node.pos()[0] + offset[0], l_node.pos()[1] + offset[1])
 
-            problems += self._mirror_constraints(l_to_r_mapping)
+            problems += self._mirror_constraints(
+                l_to_r_mapping, built_r_nodes, absent_l_nodes, add_missing, overwrite_existing)
 
             # Position
             self.recalculate_all_positions()
@@ -16306,10 +16334,9 @@ class CustomNodeGraph(NodeGraph):
 
             # Update all color r_ 3D
             if self.stl_viewer:
-                for r_node in l_to_r_mapping.values():
-                    if hasattr(self.stl_viewer, 'apply_color_to_node'):
-                        self.stl_viewer.apply_color_to_node(r_node)
-                print(f"  Applied colors to {len(l_to_r_mapping)} r_ nodes in 3D view")
+                for r_node in built_r_nodes:
+                    self.stl_viewer.apply_color_to_node(r_node)
+                print(f"  Applied colors to {len(built_r_nodes)} r_ nodes in 3D view")
 
             # Update TODO
             if self.stl_viewer:
@@ -16328,11 +16355,15 @@ class CustomNodeGraph(NodeGraph):
                 # Update 3D view
                 self.stl_viewer.render_to_image()
 
-            lines = [f"Right side nodes built: {len(l_to_r_mapping)}",
-                     f"Missing parts added: {len(missing_r_names)}"]
+            lines = []
+            if overwrite_existing:
+                lines.append(f"Existing parts overwritten: {len(existing_r_nodes)}")
+            lines.append(f"Missing parts {'added' if add_missing else '(not added)'}: {len(missing_r_names)}")
             lines += [f"  {name}" for name in missing_r_names[:20]]
             if len(missing_r_names) > 20:
                 lines.append(f"  ... and {len(missing_r_names) - 20} more")
+            if removed_collider_names:
+                lines.append(f"Colliders removed (none on the left side): {', '.join(removed_collider_names)}")
             if problems:
                 lines += ["", "Please check:"] + [f"  {problem}" for problem in problems]
             print("\n" + "\n".join(lines))
@@ -20734,7 +20765,7 @@ if __name__ == '__main__':
         buttons["Check Inertia"].clicked.connect(
             lambda: graph.check_all_inertia())
         buttons["Build r_ from l_"].clicked.connect(
-            graph.build_r_from_l)
+            lambda: graph.ask_build_r_from_l())
         buttons["Recalc Positions"].clicked.connect(
             graph.recalculate_all_positions)
         buttons["Save Project"].clicked.connect(graph.save_project)
