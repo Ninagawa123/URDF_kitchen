@@ -8,7 +8,7 @@ Description: URDF/MJCF Import functionality for URDF Kitchen.
 Author      : Ninagawa123
 Created On  : Nov 28, 2024
 Update.     : Feb 23, 2026
-Version     : 0.1.0
+Version     : 0.1.2
 License     : MIT License
 URL         : https://github.com/Ninagawa123/URDF_kitchen_beta
 Copyright (c) 2024 Ninagawa123

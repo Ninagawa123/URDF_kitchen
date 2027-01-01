@@ -5,7 +5,7 @@ Description: Shared utilities for URDF Kitchen tools (Assembler, MeshSourcer, Pa
 Author      : Ninagawa123
 Created On  : Dec 28, 2025
 Update.     : Jan 18, 2026
-Version     : 0.1.0
+Version     : 0.1.2
 License     : MIT License
 URL         : https://github.com/Ninagawa123/URDF_kitchen_beta
 Copyright (c) 2024 Ninagawa123

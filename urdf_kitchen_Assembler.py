@@ -5,7 +5,7 @@ Description: A Python script to assembling files configured with urdf_kitchen_Pa
 Author      : Ninagawa123
 Created On  : Nov 24, 2024
 Update.     : Aug 17, 2026
-Version     : 0.1.1
+Version     : 0.1.2
 License     : MIT License
 URL         : https://github.com/Ninagawa123/URDF_kitchen_beta
 Copyright (c) 2024 Ninagawa123
@@ -11126,7 +11126,7 @@ class CustomNodeGraph(NodeGraph):
         # Update TODO
         if hasattr(self, 'widget') and self.widget:
             if self.widget.window():
-                title = f"URDF Kitchen - Assembler v0.1.0 -"
+                title = f"URDF Kitchen - Assembler v0.1.2 -"
                 self.widget.window().setWindowTitle(title)
 
     def get_robot_name(self):
@@ -20629,7 +20629,7 @@ if __name__ == '__main__':
 
         # Create TODO
         main_window = QtWidgets.QMainWindow()
-        main_window.setWindowTitle("URDF Kitchen - Assembler v0.1.0 -")
+        main_window.setWindowTitle("URDF Kitchen - Assembler v0.1.2 -")
         main_window.resize(1200, 600)
 
         # Set TODO
