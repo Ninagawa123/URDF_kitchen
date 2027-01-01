@@ -5,7 +5,7 @@ Description: Shared utilities for URDF Kitchen tools (Assembler, MeshSourcer, Pa
 Author      : Ninagawa123
 Created On  : Dec 28, 2025
 Update.     : Jan 18, 2026
-Version     : 0.1.0
+Version     : 0.1.2
 License     : MIT License
 URL         : https://github.com/Ninagawa123/URDF_kitchen_beta
 Copyright (c) 2024 Ninagawa123
@@ -21,6 +21,7 @@ pip install pycollada
 pip install xacrodoc
 """
 
+import functools
 import vtk
 from vtk.util.numpy_support import vtk_to_numpy
 import numpy as np
@@ -31,6 +32,30 @@ import os
 import math
 import xml.etree.ElementTree as ET
 import subprocess
+
+
+def bulk_load(func):
+    """Run func(graph, ...) as one bulk load.
+
+    Per-connection position recalculation and intermediate 3D renders are skipped
+    while it runs (each costs O(nodes), so a load would be O(nodes^2)). func must
+    call recalculate_all_positions() itself. Nested calls are allowed, and the
+    view is rendered once when the outermost call ends, even after an error.
+    """
+    @functools.wraps(func)
+    def wrapper(graph, *args, **kwargs):
+        viewer = getattr(graph, 'stl_viewer', None)
+        graph._bulk_load_depth += 1
+        if viewer:
+            viewer.render_suspended = True
+        try:
+            return func(graph, *args, **kwargs)
+        finally:
+            graph._bulk_load_depth -= 1
+            if graph._bulk_load_depth == 0 and viewer:
+                viewer.render_suspended = False
+                viewer.render_to_image()
+    return wrapper
 
 
 # ============================================================================
@@ -212,6 +237,36 @@ class CustomColorDialog(QtWidgets.QColorDialog):
 # RENDERING UTILITIES (Mac M4 Compatibility)
 # ============================================================================
 
+class ViewportLabel(QtWidgets.QLabel):
+    """QLabel that shows rendered frames without touching the window layout.
+
+    QLabel.setPixmap() requests a new layout for every frame, which made the whole
+    window resize and repaint during animations."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._frame = None
+
+    def setPixmap(self, pixmap):
+        """Show the frame centered at its own size"""
+        if self._frame is None:
+            self.clear()  # Remove the placeholder text
+        self._frame = pixmap
+        self.update()
+
+    def pixmap(self):
+        return self._frame if self._frame is not None else super().pixmap()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)  # Background and border
+        if self._frame is not None:
+            painter = QtGui.QPainter(self)
+            painter.setClipRect(self.contentsRect())
+            painter.drawPixmap((self.width() - self._frame.width()) // 2,
+                               (self.height() - self._frame.height()) // 2, self._frame)
+            painter.end()
+
+
 class OffscreenRenderer:
     """
     Manages offscreen VTK rendering to QLabel for Mac M4 compatibility.
@@ -253,7 +308,7 @@ class OffscreenRenderer:
             w2i = vtk.vtkWindowToImageFilter()
             w2i.SetInput(self.render_window)
             w2i.ReadFrontBufferOff()
-            w2i.ShouldRerenderOn()
+            w2i.ShouldRerenderOff()  # Already rendered above
             w2i.Modified()
             w2i.Update()
 
@@ -468,16 +523,18 @@ class CameraController:
         Zoom camera (mouse wheel).
 
         Args:
-            delta: Wheel delta (positive = zoom in, negative = zoom out)
+            delta: Wheel delta (positive = zoom in, negative = zoom out, 120 = one wheel step)
             zoom_factor: Zoom speed (0.1 = 10% per step)
         """
+        # Trackpads send many small deltas, and zero deltas when the fingers are lifted
+        if delta == 0:
+            return
+
         camera = self.renderer.GetActiveCamera()
         current_scale = camera.GetParallelScale()
 
-        if delta > 0:
-            new_scale = current_scale * (1 - zoom_factor)
-        else:
-            new_scale = current_scale * (1 + zoom_factor)
+        # Exponential scaling: opposite deltas cancel out exactly
+        new_scale = current_scale * (1 - zoom_factor) ** (delta / 120.0)
 
         camera.SetParallelScale(new_scale)
         self.renderer.ResetCameraClippingRange()
@@ -4355,3 +4412,11 @@ def resolve_path_in_xml_element(elem, attr_names, xacro_file_path, verbose=False
 # URDF PARSER
 # ============================================================================
 
+
+def split_joint_axis(axis):
+    """Split a joint axis vector into (axis index 0:X 1:Y 2:Z, is_reversed).
+
+    Nodes store the axis index and the direction separately, so a tilted axis
+    is approximated by its largest component."""
+    index = max(range(3), key=lambda i: abs(axis[i]))
+    return index, axis[index] < 0
