@@ -63,6 +63,7 @@ def _parse_node(elem: ET.Element, project_dir: str) -> dict:
         "mass_kg":          mass,
         "volume_m3":        float(txt("volume") or 0.0),
         "rotation_axis":    _AXIS_NAME.get(rot_idx, str(rot_idx)),
+        "axis_reversed":    txt("axis_reversed") == "True",
         "joint_lower_deg":  round(math.degrees(float(txt("joint_lower") or 0.0)), 2),
         "joint_upper_deg":  round(math.degrees(float(txt("joint_upper") or 0.0)), 2),
         "joint_effort_Nm":  float(txt("joint_effort") or 0.0),
@@ -532,6 +533,12 @@ def modify_node(filepath: str, node_name: str, params: dict) -> dict:
             _set_text(elem, "rotation_axis", str(idx))
             changed[key] = {"before": before, "after": str(idx)}
 
+        # ── axis_reversed ──────────────────────────────────────────────────
+        elif key == "axis_reversed":
+            before = elem.findtext("axis_reversed")
+            _set_text(elem, "axis_reversed", str(bool(value)))
+            changed[key] = {"before": before, "after": str(bool(value))}
+
         # ── inertia sub-dict ───────────────────────────────────────────────
         elif key == "inertia" and isinstance(value, dict):
             inertia_e = elem.find("inertia")
@@ -659,7 +666,7 @@ def mirror_node_params(
         "mass", "volume", "joint_effort", "joint_velocity",
         "joint_damping", "joint_stiffness", "joint_armature",
         "joint_frictionloss", "joint_kv", "joint_margin",
-        "joint_lower", "joint_upper", "rotation_axis",
+        "joint_lower", "joint_upper", "rotation_axis", "axis_reversed",
         "massless_decoration", "hide_mesh",
     ]
     mirror_tags = set(ALL_MIRROR_PARAMS)
@@ -1838,6 +1845,8 @@ def export_urdf(
                 origin_rpy = points[pidx]["angle"]
 
         jtype, jaxis = urdf_joint_type(nd_child["rotation_axis"])
+        if nd_child["axis_reversed"]:
+            jaxis = jaxis.replace("1", "-1")
         jname = f"{parent}_to_{child}"
         xyz_s = f"{_fmt(origin_xyz[0])} {_fmt(origin_xyz[1])} {_fmt(origin_xyz[2])}"
         rpy_s = f"{_fmt(origin_rpy[0])} {_fmt(origin_rpy[1])} {_fmt(origin_rpy[2])}"
@@ -1876,6 +1885,8 @@ def export_urdf(
     while queue:
         parent = queue.popleft()
         for child, from_port in children_map.get(parent, []):
+            if node_data.get(child, {}).get("type") in ("CoincidentNode", "GearNode"):
+                continue  # Constraint only, not a link
             write_joint(parent, child, from_port)
             write_link(child)
             queue.append(child)

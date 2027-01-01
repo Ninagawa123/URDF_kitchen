@@ -56,7 +56,9 @@ except ImportError:
 # Import URDF Kitchen utilities for M4 Mac compatibility
 from urdf_kitchen_utils import (
     bulk_load,
-    OffscreenRenderer, CameraController, MouseDragState,
+    split_joint_axis,
+    OffscreenRenderer,
+    ViewportLabel, CameraController, MouseDragState,
     setup_signal_handlers, setup_signal_processing_timer, setup_dark_theme,
     load_mesh_to_polydata, save_polydata_to_mesh,
     calculate_inertia_tensor, calculate_inertia_with_trimesh,
@@ -264,6 +266,7 @@ def init_node_properties(node, graph=None):
     node.mesh_original_color = None  # Original color extracted from mesh file (DAE/OBJ/STL)
     node.rotation_axis = 0  # 0: X, 1: Y, 2: Z, 3: Fixed, 5: Slide
                             # NOTE: id=4 (legacy "Free") is deprecated. Use is_free_joint instead.
+    node.axis_reversed = False  # True: the joint turns/slides around the negative axis (Reverse checkbox in UI)
     node.is_free_joint = False  # True if this node is a closed-loop endpoint (Free checkbox in UI).
                                 # When combined with rotation_axis 0/1/2 → hinge closure (tree emits
                                 # <joint type="hinge" range="min max">); rotation_axis 3/5 → ball closure.
@@ -718,22 +721,20 @@ class ClosedLoopJointNode(BaseNode):
             pass
 
 
-class CoincidentNode(BaseNode):
-    """Coincident constraint node - Connects two parent nodes at the same point"""
-    __identifier__ = 'insilico.nodes'
-    NODE_NAME = 'CoincidentNode'
+class ConstraintNode(BaseNode):
+    """Base of nodes that constrain two connected nodes. Not a physical link: exports skip it."""
+    INPUT_NAMES = ('in_1', 'in_2')  # Short names for narrow width
+    INPUT_COLOR = (180, 120, 0)
+    ACTIVE_COLOR = (20, 30, 50)
+    INACTIVE_COLOR = (40, 60, 100)
 
     def __init__(self):
-        super(CoincidentNode, self).__init__()
+        super().__init__()
 
-        # Two input ports for connecting two parent nodes (short names for narrow width)
-        self.add_input('in_1', color=(180, 120, 0))
-        self.add_input('in_2', color=(180, 120, 0))
-
-        # No output port (this is a constraint node)
-
-        # Coincident node displayed in special color (blue)
-        self.set_color(40, 60, 100)
+        # Two input ports for connecting two nodes, no output port
+        for input_name in self.INPUT_NAMES:
+            self.add_input(input_name, color=self.INPUT_COLOR)
+        self.set_color(*self.INACTIVE_COLOR)
 
         # Set up double click event
         self._original_double_click = self.view.mouseDoubleClickEvent
@@ -741,24 +742,95 @@ class CoincidentNode(BaseNode):
 
     def node_double_clicked(self, event):
         """Handle double click on node"""
-        # TODO: Implement coincident inspector if needed
-        print(f"CoincidentNode '{self.name()}' double-clicked")
-        pass
+        print(f"{self.NODE_NAME} '{self.name()}' double-clicked")
+
+    def connected_input_node(self, input_name):
+        """Return the node connected to the input, or None"""
+        connected_ports = self.get_input(input_name).connected_ports()
+        return connected_ports[0].node() if connected_ports else None
 
     def update_color_by_connection(self):
         """Update node color based on connection state"""
-        # Check if both input ports are connected
-        connected_count = 0
-        for input_port in self.input_ports():
-            if input_port.connected_ports():
-                connected_count += 1
+        is_active = all(port.connected_ports() for port in self.input_ports())
+        self.set_color(*(self.ACTIVE_COLOR if is_active else self.INACTIVE_COLOR))
 
-        if connected_count >= 2:
-            # Both inputs connected: dark blue (active)
-            self.set_color(20, 30, 50)
-        else:
-            # Not fully connected: blue/gray (inactive)
-            self.set_color(40, 60, 100)
+
+class CoincidentNode(ConstraintNode):
+    """Coincident constraint node - Connects two parent nodes at the same point"""
+    __identifier__ = 'insilico.nodes'
+    NODE_NAME = 'CoincidentNode'
+
+
+class GearNode(ConstraintNode):
+    """Gear constraint node - The follower joint moves with the driver joint:
+    follower = gear_offset + gear_ratio * driver (radians, or meters for Slide)"""
+    __identifier__ = 'insilico.nodes'
+    NODE_NAME = 'GearNode'
+    INPUT_NAMES = ('driver', 'follower')
+    ACTIVE_COLOR = (70, 50, 15)
+    INACTIVE_COLOR = (130, 95, 35)
+
+    def __init__(self):
+        super().__init__()
+        self.gear_ratio = 1.0
+        self.gear_offset = 0.0
+
+    def node_double_clicked(self, event):
+        """Open the gear settings"""
+        self.graph.show_gear_inspector(self)
+
+    def driver_node(self):
+        return self.connected_input_node('driver')
+
+    def follower_node(self):
+        return self.connected_input_node('follower')
+
+    def follower_position(self, driver_position):
+        """Follower joint position for the given driver joint position"""
+        return self.gear_offset + self.gear_ratio * driver_position
+
+    def driver_position(self, follower_position):
+        """Driver joint position for the given follower joint position, or None when ratio is 0"""
+        if self.gear_ratio == 0:
+            return None
+        return (follower_position - self.gear_offset) / self.gear_ratio
+
+    def problem(self):
+        """Return why this gear cannot work, or None when it is valid"""
+        driver, follower = self.driver_node(), self.follower_node()
+        if driver is None or follower is None:
+            return "connect both driver and follower"
+        if driver is follower:
+            return "driver and follower are the same node"
+        for node in (driver, follower):
+            if getattr(node, 'rotation_axis', 3) not in (0, 1, 2, 5):
+                return f"'{node.name()}' has no X/Y/Z/Slide joint"
+        return None
+
+
+def gears_connected_to(node, input_name):
+    """Return the GearNodes that use this node as 'driver' or 'follower'"""
+    return [port.node()
+            for output_port in node.output_ports()
+            for port in output_port.connected_ports()
+            if isinstance(port.node(), GearNode) and port.name() == input_name]
+
+
+def joint_axis_vector(node):
+    """Return the signed joint axis of a node, e.g. [0, -1, 0]"""
+    axis_id = getattr(node, 'rotation_axis', 0)
+    if axis_id == 5:  # Slide
+        axis_id = getattr(node, 'slide_axis', 0)
+    axis = [0, 0, 0]
+    axis[axis_id if axis_id in (0, 1, 2) else 0] = -1 if getattr(node, 'axis_reversed', False) else 1
+    return axis
+
+
+def set_joint_axis_from_xml(node, axis_elem):
+    """Set the rotation axis and direction of a node from an <axis xyz="..."> element"""
+    axis_xyz = [float(v) for v in axis_elem.get('xyz', '1 0 0').split()]
+    node.rotation_axis, node.axis_reversed = split_joint_axis(axis_xyz)
+    print(f"Set rotation axis: {node.rotation_axis} (reversed: {node.axis_reversed}) from xyz: {axis_xyz}")
 
 
 class NumericLineEdit(QtWidgets.QLineEdit):
@@ -1188,6 +1260,16 @@ class InspectorWindow(QtWidgets.QWidget):
             "  Free + Fixed/Slide : ball closure (3 DOF free rotation)"
         )
         self.free_checkbox.toggled.connect(self.on_free_checkbox_toggled)
+
+        # Reverse: the joint uses the negative axis. Min/Max keep their values.
+        self.reverse_checkbox = QtWidgets.QCheckBox("Reverse")
+        self.reverse_checkbox.setToolTip(
+            "Reverse the positive direction of the joint (axis = -1).\n"
+            "Min/Max keep their values and are measured in the reversed direction."
+        )
+        self.reverse_checkbox.toggled.connect(self.on_reverse_checkbox_toggled)
+        rotation_layout.addWidget(self.reverse_checkbox)
+        rotation_layout.addSpacing(10)
         rotation_layout.addWidget(self.free_checkbox)
 
         rotation_layout.addStretch()  # Add margin on right
@@ -2645,6 +2727,9 @@ class InspectorWindow(QtWidgets.QWidget):
             self.free_checkbox.blockSignals(True)
             self.free_checkbox.setChecked(_is_free)
             self.free_checkbox.blockSignals(False)
+            self.reverse_checkbox.blockSignals(True)
+            self.reverse_checkbox.setChecked(bool(getattr(node, 'axis_reversed', False)))
+            self.reverse_checkbox.blockSignals(False)
 
             # Set Body Angle (display in degrees)
             # Get and apply Ang value from connected parent node's outport
@@ -2887,6 +2972,11 @@ class InspectorWindow(QtWidgets.QWidget):
         (実際の MJCF 出力の分岐は _get_joint_info と equality writer 側で判定する)"""
         if self.current_node is not None:
             self.current_node.is_free_joint = bool(checked)
+
+    def on_reverse_checkbox_toggled(self, checked: bool):
+        """Store the joint direction in the current node"""
+        if self.current_node is not None:
+            self.current_node.axis_reversed = bool(checked)
 
     def _update_limit_labels_for_axis(self, axis_id):
         """Switch labels to Lower/Upper(m) when Slide is selected, otherwise Min/Max Angle(deg)"""
@@ -3291,17 +3381,9 @@ class InspectorWindow(QtWidgets.QWidget):
                     # Process rotation axis
                     axis_elem = joint_elem.find('axis')
                     if axis_elem is not None:
-                        axis_xyz = axis_elem.get('xyz', '1 0 0').split()
-                        axis_values = [float(x) for x in axis_xyz]
-                        if axis_values[2] == 1:  # Z axis
-                            self.current_node.rotation_axis = 2
-                            self.axis_group.button(2).setChecked(True)
-                        elif axis_values[1] == 1:  # Y axis
-                            self.current_node.rotation_axis = 1
-                            self.axis_group.button(1).setChecked(True)
-                        else:  # X axis (default)
-                            self.current_node.rotation_axis = 0
-                            self.axis_group.button(0).setChecked(True)
+                        set_joint_axis_from_xml(self.current_node, axis_elem)
+                        self.axis_group.button(self.current_node.rotation_axis).setChecked(True)
+                        self.reverse_checkbox.setChecked(self.current_node.axis_reversed)
 
                 # Process Joint limits
                 limit_elem = joint_elem.find('limit')
@@ -3475,18 +3557,9 @@ class InspectorWindow(QtWidgets.QWidget):
                 # Process rotation axis
                 axis_elem = joint_elem.find('axis')
                 if axis_elem is not None:
-                    axis_xyz = axis_elem.get('xyz', '1 0 0').split()
-                    axis_values = [float(x) for x in axis_xyz]
-                    if axis_values[2] == 1:  # Z axis
-                        self.current_node.rotation_axis = 2
-                        self.axis_group.button(2).setChecked(True)
-                    elif axis_values[1] == 1:  # Y axis
-                        self.current_node.rotation_axis = 1
-                        self.axis_group.button(1).setChecked(True)
-                    else:  # X axis (default)
-                        self.current_node.rotation_axis = 0
-                        self.axis_group.button(0).setChecked(True)
-                    print(f"Set rotation axis: {self.current_node.rotation_axis} from xyz: {axis_xyz}")
+                    set_joint_axis_from_xml(self.current_node, axis_elem)
+                    self.axis_group.button(self.current_node.rotation_axis).setChecked(True)
+                    self.reverse_checkbox.setChecked(self.current_node.axis_reversed)
 
                 # Process Joint limits
                 limit_elem = joint_elem.find('limit')
@@ -3810,8 +3883,7 @@ class InspectorWindow(QtWidgets.QWidget):
 
             # Rotation axis
             axis_id = getattr(node, 'rotation_axis', 0)
-            axis_options = ["1 0 0", "0 1 0", "0 0 1", "0 0 0"]
-            axis_vector = axis_options[axis_id] if 0 <= axis_id < len(axis_options) else "1 0 0"
+            axis_vector = "0 0 0" if axis_id == 3 else ' '.join(str(v) for v in joint_axis_vector(node))
             is_fixed = (axis_id == 3)
             joint_type = "fixed" if is_fixed else "revolute"
 
@@ -4245,17 +4317,9 @@ class InspectorWindow(QtWidgets.QWidget):
                 else:
                     axis_elem = joint_elem.find('axis')
                     if axis_elem is not None:
-                        axis_xyz = axis_elem.get('xyz', '1 0 0').split()
-                        axis_values = [float(x) for x in axis_xyz]
-                        if axis_values[2] == 1:
-                            self.current_node.rotation_axis = 2
-                            self.axis_group.button(2).setChecked(True)
-                        elif axis_values[1] == 1:
-                            self.current_node.rotation_axis = 1
-                            self.axis_group.button(1).setChecked(True)
-                        else:
-                            self.current_node.rotation_axis = 0
-                            self.axis_group.button(0).setChecked(True)
+                        set_joint_axis_from_xml(self.current_node, axis_elem)
+                        self.axis_group.button(self.current_node.rotation_axis).setChecked(True)
+                        self.reverse_checkbox.setChecked(self.current_node.axis_reversed)
 
                 # Process Joint limits
                 limit_elem = joint_elem.find('limit')
@@ -4929,7 +4993,8 @@ class InspectorWindow(QtWidgets.QWidget):
                     lower_text = self.lower_limit_input.placeholderText()
 
                 lower_deg = float(lower_text)
-                lower_rad = math.radians(lower_deg)
+                is_slide = getattr(self.current_node, 'rotation_axis', 0) == 5  # Slide limits are in meters
+                lower_rad = lower_deg if is_slide else math.radians(lower_deg)
 
                 # Save current transform transform
                 self.stl_viewer.store_current_transform(self.current_node)
@@ -4952,7 +5017,8 @@ class InspectorWindow(QtWidgets.QWidget):
                     upper_text = self.upper_limit_input.placeholderText()
 
                 upper_deg = float(upper_text)
-                upper_rad = math.radians(upper_deg)
+                is_slide = getattr(self.current_node, 'rotation_axis', 0) == 5  # Slide limits are in meters
+                upper_rad = upper_deg if is_slide else math.radians(upper_deg)
 
                 # Save current transform
                 self.stl_viewer.store_current_transform(self.current_node)
@@ -6284,7 +6350,7 @@ class SettingsDialog(QtWidgets.QDialog):
             if getattr(n, 'is_camera_node', False):
                 return True
             cls_name = n.__class__.__name__
-            if cls_name in ('CoincidentNode', 'ClosedLoopJointNode'):
+            if cls_name in ('CoincidentNode', 'GearNode', 'ClosedLoopJointNode'):
                 return True
             return False
 
@@ -6690,7 +6756,7 @@ class STLViewerWidget(QtWidgets.QWidget):
         self.progress_bar.hide()
 
         # Use QLabel instead of QVTKRenderWindowInteractor for M4 Mac compatibility
-        self.vtk_display = QLabel(self)
+        self.vtk_display = ViewportLabel(self)
         self.vtk_display.setMinimumSize(100, 1)  # min width100px、height1pxup tocan shrink
         self.vtk_display.setStyleSheet("""
             QLabel {
@@ -7273,7 +7339,15 @@ class STLViewerWidget(QtWidgets.QWidget):
         # meshes reset via _rotate_children; internal actor update becomes no-op.
         self.current_angle = 0
         if target_node is not None:
-            self.show_angle(target_node, 0.0)
+            # The rest pose of geared joints is defined by the driver at zero
+            rest_node, visited = target_node, set()
+            while rest_node not in visited:
+                visited.add(rest_node)
+                for gear in gears_connected_to(rest_node, 'follower'):
+                    if gear.problem() is None and gear.gear_ratio != 0:
+                        rest_node = gear.driver_node()
+                        break
+            self.show_angle(rest_node, 0.0)
 
         # Clean up cached originals
         self.original_transforms.clear()
@@ -7302,9 +7376,72 @@ class STLViewerWidget(QtWidgets.QWidget):
         # Save current
         node.current_joint_angle = angle_rad
 
-        # Angle transform
-        angle_deg = math.degrees(angle_rad)
+        transform = self._pose_node(node, angle_rad)
 
+        # Enable Inherit to Subnodes if rotate Inherit Subnodes
+        if self.follow_children and hasattr(node, 'graph'):
+            self._rotate_children(node, transform)
+        else:
+            # Disable Inherit to Subnodes if transform Inherit Subnodes
+            if hasattr(node, 'graph'):
+                self._restore_children_transforms(node)
+
+        self._move_geared_joints(node, angle_rad)
+
+        self.render_to_image()
+
+        print(f"Showing joint position: {angle_rad} (rad, or m for Slide)")
+
+    @staticmethod
+    def _apply_joint_motion(transform, node, position):
+        """Rotate/translate the transform by the joint position (radians, or meters for Slide)"""
+        axis = joint_axis_vector(node)
+        rot_axis = getattr(node, 'rotation_axis', 3)
+        if rot_axis in (0, 1, 2):
+            transform.RotateWXYZ(math.degrees(position), *axis)
+        elif rot_axis == 5:
+            transform.Translate(*(v * position for v in axis))
+
+    @staticmethod
+    def _geared_joint_positions(node, position):
+        """Return {node: joint position} of all joints geared to this node, in both directions"""
+        positions = {node: position}
+        queue = [node]
+        while queue:
+            current = queue.pop(0)
+            linked = [(gear, gear.follower_node(), gear.follower_position)
+                      for gear in gears_connected_to(current, 'driver')]
+            linked += [(gear, gear.driver_node(), gear.driver_position)
+                       for gear in gears_connected_to(current, 'follower')]
+            for gear, other, convert in linked:
+                if gear.problem() or other in positions:
+                    continue
+                other_position = convert(positions[current])
+                if other_position is not None:
+                    positions[other] = other_position
+                    queue.append(other)
+        return positions
+
+    def _move_geared_joints(self, node, position):
+        """Move the joints that are geared to this node, whichever side it is on"""
+        positions = self._geared_joint_positions(node, position)
+        if len(positions) == 1:
+            return
+        for geared_node, geared_position in positions.items():
+            geared_node.current_joint_angle = geared_position
+
+        def depth(geared_node):
+            parent = geared_node.graph._get_parent_node(geared_node)
+            return 0 if parent is None else 1 + depth(parent)
+
+        # Parents first: a geared joint may be mounted on another one (e.g. knee and shin)
+        for geared_node in sorted(positions, key=depth):
+            transform = self._pose_node(geared_node, positions[geared_node])
+            if self.follow_children:
+                self._rotate_children(geared_node, transform)
+
+    def _pose_node(self, node, position):
+        """Place the node on its parent with the joint at the given position. Returns the transform."""
         # Get / create transform (lazy for pure-axis empty nodes).
         transform = self._ensure_transform_entry(node)
 
@@ -7383,29 +7520,12 @@ class STLViewerWidget(QtWidgets.QWidget):
             transform.RotateY(eo_deg[1])
             transform.RotateX(eo_deg[0])
 
-        # body_angle already applied above — apply only the joint angle here.
-        if hasattr(node, 'rotation_axis'):
-            if node.rotation_axis == 0:
-                transform.RotateX(angle_deg)
-            elif node.rotation_axis == 1:
-                transform.RotateY(angle_deg)
-            elif node.rotation_axis == 2:
-                transform.RotateZ(angle_deg)
+        # body_angle already applied above — apply only the joint motion here.
+        self._apply_joint_motion(transform, node, position)
 
         # No-op for empty nodes (no actor to update); child propagation still runs.
         self._set_actor_transform_if_present(node, transform)
-
-        # Enable Inherit to Subnodes if rotate Inherit Subnodes
-        if self.follow_children and hasattr(node, 'graph'):
-            self._rotate_children(node, transform)
-        else:
-            # Disable Inherit to Subnodes if transform Inherit Subnodes
-            if hasattr(node, 'graph'):
-                self._restore_children_transforms(node)
-
-        self.render_to_image()
-
-        print(f"Showing angle: {angle_rad} rad ({angle_deg} deg)")
+        return transform
 
     def show_inertial_origin(self, node, xyz):
         """Inertial OrigintextXYZtransformstextdisplay(textーtexttransformstext)"""
@@ -7633,7 +7753,6 @@ class STLViewerWidget(QtWidgets.QWidget):
                 import math
                 slide_lower = getattr(node, 'slide_lower', -0.05)
                 slide_upper = getattr(node, 'slide_upper', 0.05)
-                slide_axis = getattr(node, 'slide_axis', 0)  # 0=X, 1=Y, 2=Z
 
                 # Update angle for oscillation
                 angle_step = 2.0
@@ -7714,17 +7833,15 @@ class STLViewerWidget(QtWidgets.QWidget):
                 # joint_origin_rpy and parent_point_angle.
 
                 # Apply slide translation
-                if slide_axis == 0:  # X axis
-                    transform.Translate(slide_pos, 0, 0)
-                elif slide_axis == 1:  # Y axis
-                    transform.Translate(0, slide_pos, 0)
-                else:  # Z axis
-                    transform.Translate(0, 0, slide_pos)
+                node.current_joint_angle = slide_pos
+                self._apply_joint_motion(transform, node, slide_pos)
 
                 self._set_actor_transform_if_present(node, transform)
 
                 if self.follow_children and hasattr(node, 'graph'):
                     self._rotate_children(node, transform)
+
+                self._move_geared_joints(node, slide_pos)
 
                 self.render_to_image()
                 return  # Slide processing complete
@@ -7850,19 +7967,16 @@ class STLViewerWidget(QtWidgets.QWidget):
                     transform.RotateX(eo_deg[0])
 
                 # body_angle already applied above — apply only the current angle here.
-                if hasattr(node, 'rotation_axis'):
-                    if node.rotation_axis == 0:
-                        transform.RotateX(self.current_angle)
-                    elif node.rotation_axis == 1:
-                        transform.RotateY(self.current_angle)
-                    elif node.rotation_axis == 2:
-                        transform.RotateZ(self.current_angle)
+                node.current_joint_angle = math.radians(self.current_angle)
+                self._apply_joint_motion(transform, node, node.current_joint_angle)
 
                 self._set_actor_transform_if_present(node, transform)
 
                 # Enable Inherit to Subnodes if rotate Inherit Subnodes
                 if self.follow_children and hasattr(node, 'graph'):
                     self._rotate_children(node, transform)
+
+                self._move_geared_joints(node, node.current_joint_angle)
 
             self.render_to_image()
 
@@ -7937,16 +8051,8 @@ class STLViewerWidget(QtWidgets.QWidget):
                     child_transform.RotateX(eo_deg[0])
 
                 # Apply current
-                child_joint_angle = getattr(child_node, 'current_joint_angle', 0.0)
-                if child_joint_angle != 0.0:
-                    child_angle_deg = math.degrees(child_joint_angle)
-                    if hasattr(child_node, 'rotation_axis'):
-                        if child_node.rotation_axis == 0:    # X-axis
-                            child_transform.RotateX(child_angle_deg)
-                        elif child_node.rotation_axis == 1:  # Y-axis
-                            child_transform.RotateY(child_angle_deg)
-                        elif child_node.rotation_axis == 2:  # Z-axis
-                            child_transform.RotateZ(child_angle_deg)
+                self._apply_joint_motion(child_transform, child_node,
+                                         getattr(child_node, 'current_joint_angle', 0.0))
 
                 # Store the child's transform (create entry lazily so empty
                 # child nodes can still act as joint frames for their own
@@ -9736,6 +9842,46 @@ class ClosedLoopInspectorWindow(QtWidgets.QWidget):
             # Todo
             super(ClosedLoopInspectorWindow, self).keyPressEvent(event)
 
+class GearInspectorWindow(QtWidgets.QDialog):
+    """Settings of a GearNode. Changes are stored immediately."""
+
+    def __init__(self, gear, parent=None):
+        super().__init__(parent)
+        self.gear = gear
+        self.setWindowTitle(f"Gear Inspector - {gear.name()}")
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+
+        follower = gear.follower_node()
+        self.is_slide = getattr(follower, 'rotation_axis', 0) == 5
+        offset = gear.gear_offset if self.is_slide else math.degrees(gear.gear_offset)
+
+        self.ratio_input = create_numeric_input()
+        self.ratio_input.setValue(gear.gear_ratio)
+        self.ratio_input.valueChanged.connect(self._store_ratio)
+        self.offset_input = create_numeric_input()
+        self.offset_input.setValue(round(offset, 6))
+        self.offset_input.valueChanged.connect(self._store_offset)
+
+        layout = QtWidgets.QFormLayout(self)
+        for label, node in (("Driver:", gear.driver_node()), ("Follower:", follower)):
+            layout.addRow(label, QtWidgets.QLabel(node.name() if node else "(not connected)"))
+        layout.addRow("Ratio:", self.ratio_input)
+        layout.addRow("Offset (m):" if self.is_slide else "Offset (deg):", self.offset_input)
+        note = QtWidgets.QLabel(
+            "Follower = Offset + Ratio x Driver. A negative ratio turns it the other way.\n"
+            "The follower is exported without a motor.")
+        layout.addRow(note)
+        problem = gear.problem()
+        if problem:
+            layout.addRow(QtWidgets.QLabel(f"Not active: {problem}"))
+
+    def _store_ratio(self, value):
+        self.gear.gear_ratio = value
+
+    def _store_offset(self, value):
+        self.gear.gear_offset = value if self.is_slide else math.radians(value)
+
+
 class CustomNodeGraph(NodeGraph):
     def __init__(self, stl_viewer):
         super(CustomNodeGraph, self).__init__()
@@ -9819,6 +9965,10 @@ class CustomNodeGraph(NodeGraph):
             # CoincidentNode
             self.register_node(CoincidentNode)
             print(f"Registered node type: {CoincidentNode.NODE_NAME}")
+
+            # GearNode
+            self.register_node(GearNode)
+            print(f"Registered node type: {GearNode.NODE_NAME}")
 
         except Exception as e:
             print(f"Error registering node types: {str(e)}")
@@ -10171,7 +10321,7 @@ class CustomNodeGraph(NodeGraph):
         "mass_value", "volume_value",
         "inertia", "inertial_origin", "visual_origin",
         # Rotation / axis
-        "rotation_axis", "is_free_joint",
+        "rotation_axis", "axis_reversed", "is_free_joint",
         "slide_axis", "slide_lower", "slide_upper",
         "body_angle",
         # Joint parameters
@@ -10665,8 +10815,8 @@ class CustomNodeGraph(NodeGraph):
             node.set_color(45, 45, 45)  # NOTE
             return
 
-        # CoincidentNode has its own color logic
-        if isinstance(node, CoincidentNode):
+        # Constraint nodes have their own color logic
+        if isinstance(node, ConstraintNode):
             node.update_color_by_connection()
             return
 
@@ -10915,8 +11065,8 @@ class CustomNodeGraph(NodeGraph):
                 except Exception as pipe_error:
                     print(f"  ⚠ Warning: Could not schedule cyan color: {str(pipe_error)}")
 
-            # Update CoincidentNode color based on connection state
-            if isinstance(child_node, CoincidentNode):
+            # Update constraint node color based on connection state
+            if isinstance(child_node, ConstraintNode):
                 child_node.update_color_by_connection()
 
             # Update color
@@ -10951,8 +11101,8 @@ class CustomNodeGraph(NodeGraph):
             self.stl_viewer.reset_stl_transform(child_node)
             print(f"Reset position for node: {child_node.name()}")
 
-            # Update CoincidentNode color based on connection state
-            if isinstance(child_node, CoincidentNode):
+            # Update constraint node color based on connection state
+            if isinstance(child_node, ConstraintNode):
                 child_node.update_color_by_connection()
 
             # Update color
@@ -11218,12 +11368,12 @@ class CustomNodeGraph(NodeGraph):
     def _collect_export_graph_edges(self) -> list[tuple[Any, Any, int]]:
         edges: list[tuple[Any, Any, int]] = []
         for node in self.all_nodes():
-            if isinstance(node, CoincidentNode):
+            if isinstance(node, ConstraintNode):
                 continue
             for port_idx, port in enumerate(node.output_ports()):
                 for connected_port in port.connected_ports():
                     child = connected_port.node()
-                    if isinstance(child, CoincidentNode):
+                    if isinstance(child, ConstraintNode):
                         continue
                     if getattr(child, "massless_decoration", False):
                         continue
@@ -11340,7 +11490,7 @@ class CustomNodeGraph(NodeGraph):
 
         for node in self.all_nodes():
             name = node.name()
-            if name in link_map or isinstance(node, CoincidentNode):
+            if name in link_map or isinstance(node, ConstraintNode):
                 continue
             if self._is_imu_or_camera_node(node):
                 link_map[name] = name
@@ -11891,8 +12041,8 @@ class CustomNodeGraph(NodeGraph):
             for connected_port in port.connected_ports():
                 child_node = connected_port.node()
                 if child_node not in visited_nodes:
-                    # Skip CoincidentNode (constraint-only, not a physical link)
-                    if isinstance(child_node, CoincidentNode):
+                    # Skip constraint nodes (constraint-only, not a physical link)
+                    if isinstance(child_node, ConstraintNode):
                         continue
                     # IMU SITE / Camera: MJCF と同様、link・joint は書かない
                     if self._is_imu_or_camera_node(child_node):
@@ -12108,6 +12258,11 @@ class CustomNodeGraph(NodeGraph):
         except Exception as e:
             print(f"Error showing inspector: {str(e)}")
             traceback.print_exc()
+
+    def show_gear_inspector(self, gear):
+        """Show the settings window of a GearNode"""
+        window = GearInspectorWindow(gear, self.widget.window())
+        window.show()
 
     def show_closed_loop_inspector(self, node, screen_pos=None):
         """
@@ -12328,6 +12483,11 @@ class CustomNodeGraph(NodeGraph):
             ET.SubElement(node_elem, "color").text = color_str
         if hasattr(node, 'rotation_axis'):
             ET.SubElement(node_elem, "rotation_axis").text = str(node.rotation_axis)
+        if hasattr(node, 'axis_reversed'):
+            ET.SubElement(node_elem, "axis_reversed").text = str(bool(node.axis_reversed))
+        if isinstance(node, GearNode):
+            ET.SubElement(node_elem, "gear_ratio").text = str(node.gear_ratio)
+            ET.SubElement(node_elem, "gear_offset").text = str(node.gear_offset)
         # is_free_joint: Free ラジオ (=独立 CheckBox) の状態を True/False で保存。
         # 旧プロジェクト (rotation_axis=4=legacy Free) は _load_node_data で
         # is_free_joint=True + rotation_axis=3 に自動マイグレートされる。
@@ -12998,6 +13158,12 @@ class CustomNodeGraph(NodeGraph):
             rotation_axis_elem = node_elem.find("rotation_axis")
             if rotation_axis_elem is not None:
                 node.rotation_axis = int(rotation_axis_elem.text)
+            axis_reversed_text = node_elem.findtext("axis_reversed")
+            if axis_reversed_text is not None:
+                node.axis_reversed = axis_reversed_text.strip().lower() == 'true'
+            if isinstance(node, GearNode):
+                node.gear_ratio = float(node_elem.findtext("gear_ratio") or 1.0)
+                node.gear_offset = float(node_elem.findtext("gear_offset") or 0.0)
 
             # is_free_joint: 明示保存されていれば復元。旧プロジェクトで無ければ
             # 直後のマイグレーション処理で決定 (rotation_axis=4 なら True 化)。
@@ -14644,15 +14810,7 @@ class CustomNodeGraph(NodeGraph):
                         # Process
                         axis_elem = joint_elem.find('axis')
                         if axis_elem is not None:
-                            axis_xyz = axis_elem.get('xyz', '1 0 0').split()
-                            axis_values = [float(x) for x in axis_xyz]
-                            if axis_values[2] == 1:      # Z-axis
-                                new_node.rotation_axis = 2
-                            elif axis_values[1] == 1:    # Y-axis
-                                new_node.rotation_axis = 1
-                            else:                        # X（）
-                                new_node.rotation_axis = 0
-                            print(f"Set rotation axis: {new_node.rotation_axis} from xyz: {axis_xyz}")
+                            set_joint_axis_from_xml(new_node, axis_elem)
 
                     # Joint limits process joint
                     limit_elem = joint_elem.find('limit')
@@ -15429,21 +15587,214 @@ class CustomNodeGraph(NodeGraph):
                 if not isinstance(child_node, ClosedLoopJointNode):
                     self._apply_transform_correction_to_subtree(child_node, correction_transform, visited)
 
+    @staticmethod
+    def _right_side_name(name):
+        """'l_arm' -> 'r_arm', 'L_arm' -> 'R_arm', None when the name is not on the left side"""
+        prefix = {'l_': 'r_', 'L_': 'R_'}.get(name[:2])
+        return prefix + name[2:] if prefix else None
+
+    @staticmethod
+    def _mirrored_joint_sign(l_node, r_node):
+        """Return s in 'right joint position = s * left joint position' for a mirrored pose.
+
+        Mirroring across the XZ plane flips rotations about X and Z and slides along Y."""
+        axis_id = getattr(l_node, 'rotation_axis', 3)
+        flips = getattr(l_node, 'slide_axis', 0) == 1 if axis_id == 5 else axis_id in (0, 2)
+        same_direction = (bool(getattr(l_node, 'axis_reversed', False))
+                          == bool(getattr(r_node, 'axis_reversed', False)))
+        return -1 if flips == same_direction else 1
+
+    def _mirrored_point(self, point):
+        """Return the point mirrored across the XZ plane"""
+        mirrored = copy.deepcopy(point)
+        x, y, z = mirrored['xyz']
+        mirrored['xyz'] = [x, 0.0 - y, z]
+        for key in ('rpy', 'angle'):
+            if key in mirrored:
+                roll, pitch, yaw = mirrored[key]
+                mirrored[key] = [0.0 - roll, pitch, 0.0 - yaw]
+        mirrored['name'] = self._right_side_name(mirrored.get('name') or '') or mirrored.get('name')
+        return mirrored
+
+    def _record_right_node(self, node, removed_nodes):
+        """Record the state of an existing right node before it is rebuilt"""
+        outputs = []
+        for index, port in enumerate(node.output_ports()):
+            for target in port.connected_ports():
+                if target.node() not in removed_nodes:
+                    outputs.append((index, copy.deepcopy(node.points[index]), target.node(), target.name()))
+        parent_port = None
+        for input_port in node.input_ports():
+            for connected_port in input_port.connected_ports():
+                if connected_port.node() not in removed_nodes:
+                    parent_port = connected_port
+        motor_attributes = ('is_free_joint', 'joint_effort', 'joint_velocity', 'joint_damping', 'joint_stiffness',
+                            'joint_kv', 'joint_margin', 'joint_armature', 'joint_frictionloss')
+        return {
+            'pos': tuple(node.pos()),
+            'rotation_axis': node.rotation_axis,
+            'axis_reversed': bool(node.axis_reversed),
+            'motor': {attr: getattr(node, attr) for attr in motor_attributes},
+            'outputs': outputs,          # Connections to nodes that are not rebuilt
+            'parent_port': parent_port,  # Port of a parent that is not rebuilt
+        }
+
+    def _output_port_for(self, node, point, index=None):
+        """Return a free output port of the node at the given point.
+
+        Uses port 'index' if it is free, otherwise adds a port. None if the node cannot have more ports."""
+        ports = node.output_ports()
+        if index is not None and index < len(ports) and not ports[index].connected_ports():
+            node.points[index] = copy.deepcopy(point)
+            return ports[index]
+        if not hasattr(node, '_add_output'):
+            return None
+        port_name = node._add_output()
+        node.points[-1] = copy.deepcopy(point)
+        return node.get_output(port_name)
+
+    def _mirrored_parent_port(self, parent, l_port):
+        """Return the free output port of a center part where the right part belongs.
+
+        Uses an existing point at the mirrored position (within 1 mm), otherwise adds one."""
+        point = self._mirrored_point(parent.points[parent.output_ports().index(l_port)])
+
+        def distance(other, key):
+            return max(abs(a - b) for a, b in zip(other.get(key, [0.0] * 3), point.get(key, [0.0] * 3)))
+
+        candidates = [
+            (distance(other, 'xyz'), index)
+            for index, (port, other) in enumerate(zip(parent.output_ports(), parent.points))
+            if not port.connected_ports() and distance(other, 'xyz') < 1e-3 and distance(other, 'angle') < 1e-3]
+        if candidates:
+            return parent.output_ports()[min(candidates)[1]]
+        return self._output_port_for(parent, point)
+
+    def _connect_right_side(self, l_to_r_mapping, existing_r_state):
+        """Connect the rebuilt right nodes like the left ones. Returns a list of problems."""
+        problems = []
+
+        # Connections from left nodes
+        for l_node, r_node in l_to_r_mapping.items():
+            for index, l_port in enumerate(l_node.output_ports()):
+                for target_port in l_port.connected_ports():
+                    target = target_port.node()
+                    if isinstance(target, ConstraintNode):
+                        continue  # See _mirror_constraints
+                    r_target = l_to_r_mapping.get(target)
+                    if r_target is None:
+                        # Child without l_ prefix: look for a matching right node
+                        name = target.name()
+                        r_target = self.get_node_by_name(
+                            name.replace('l_', 'r_', 1) if 'l_' in name else 'r_' + name)
+                    r_input = r_target.get_input(target_port.name()) if r_target and r_target is not target else None
+                    if r_input is None:
+                        problems.append(f"'{target.name()}' (child of '{l_node.name()}') has no right side part")
+                    elif not r_input.connected_ports():
+                        r_node.output_ports()[index].connect_to(r_input)
+
+        # Connections from center parts
+        for l_node, r_node in l_to_r_mapping.items():
+            r_input, l_input = r_node.get_input('in'), l_node.get_input('in')
+            if r_input.connected_ports() or not l_input.connected_ports():
+                continue
+            l_port = l_input.connected_ports()[0]
+            parent = l_port.node()
+            state = existing_r_state.get(r_node.name())
+            port = state['parent_port'] if state else None
+            if port is None or port.node() is not parent or port.connected_ports():
+                port = self._mirrored_parent_port(parent, l_port) if hasattr(parent, 'points') else None
+            if port is None:
+                problems.append(f"'{r_node.name()}' could not be connected to '{parent.name()}'")
+                continue
+            port.connect_to(r_input)
+            print(f"  Connected {parent.name()}.{port.name()} -> {r_node.name()}")
+
+        # Connections that only the existing right nodes had (gears, extra parts)
+        for r_node in l_to_r_mapping.values():
+            state = existing_r_state.get(r_node.name())
+            for index, point, target, input_name in (state['outputs'] if state else []):
+                target_input = target.get_input(input_name)
+                if not target_input.connected_ports():
+                    self._output_port_for(r_node, point, index).connect_to(target_input)
+        return problems
+
+    def _mirror_constraints(self, l_to_r_mapping):
+        """Create the right side copies of gears and coincident constraints. Returns a list of problems."""
+        problems = []
+        right_nodes = set(l_to_r_mapping.values())
+        constraints = [node for node in self.all_nodes() if isinstance(node, ConstraintNode)]
+
+        def ends_of(constraint):
+            return {name: constraint.connected_input_node(name) for name in constraint.INPUT_NAMES}
+
+        for constraint in list(constraints):
+            ends = ends_of(constraint)
+            if not any(node in l_to_r_mapping for node in ends.values()):
+                continue
+            if None in ends.values():
+                problems.append(f"'{constraint.name()}': one input is not connected")
+                continue
+            if any(node in right_nodes for node in ends.values()):
+                continue  # Links the left side to the right side: nothing to copy
+
+            # Reuse the right side constraint if it exists, and complete it
+            r_ends = {name: l_to_r_mapping.get(node, node) for name, node in ends.items()}
+            r_constraint = None
+            for other in constraints:
+                other_ends = ends_of(other)
+                if (other is not constraint and type(other) is type(constraint)
+                        and any(node in right_nodes for node in other_ends.values())
+                        and all(node in (None, r_ends[name]) for name, node in other_ends.items())):
+                    r_constraint = other
+                    break
+            if r_constraint is None:
+                name = constraint.name()
+                r_name = self._right_side_name(name) or re.sub(r'_([lL])_', lambda m: '_r_' if m[1] == 'l' else '_R_',
+                                                               name, count=1)
+                l_end = next(node for node in ends.values() if node in l_to_r_mapping)
+                r_end = l_to_r_mapping[l_end]
+                r_constraint = self.create_node(
+                    f"{constraint.__identifier__}.{type(constraint).__name__}",
+                    name=r_name if r_name != name else f"{name}_r",
+                    pos=[a + b - c for a, b, c in zip(constraint.pos(), r_end.pos(), l_end.pos())])
+                constraints.append(r_constraint)
+                if isinstance(constraint, GearNode):
+                    driver_sign = self._mirrored_joint_sign(ends['driver'], r_ends['driver'])
+                    follower_sign = self._mirrored_joint_sign(ends['follower'], r_ends['follower'])
+                    r_constraint.gear_ratio = constraint.gear_ratio * driver_sign * follower_sign
+                    r_constraint.gear_offset = constraint.gear_offset * follower_sign
+                print(f"  Created {r_constraint.name()} from {name}")
+
+            for input_name, r_node in r_ends.items():
+                if r_constraint.connected_input_node(input_name) is not None:
+                    continue
+                l_port = constraint.get_input(input_name).connected_ports()[0]
+                index = l_port.node().output_ports().index(l_port)
+                point = self._mirrored_point(l_port.node().points[index])
+                port = self._output_port_for(r_node, point, index if r_node in right_nodes else None)
+                port.connect_to(r_constraint.get_input(input_name))
+            r_constraint.update_color_by_connection()
+        return problems
+
+    @bulk_load
     def build_r_from_l(self):
-        """text(l_)textnodetext(r_)textnodetextcreate"""
+        """Build the right side (r_ / R_) from the left side (l_ / L_).
+
+        Right parts that exist are rebuilt in place and keep their mesh, colliders,
+        joint direction and extra connections. Missing right parts are created and
+        connected the same way as their left counterparts."""
         print("Building right side (r_) from left side (l_)...")
 
         try:
-            # Node
-            l_nodes = {}
-            for node in self.all_nodes():
-                node_name = node.name()
-                if node_name.startswith('l_'):
-                    l_nodes[node_name] = node
-                    print(f"Found left node: {node_name}")
+            nodes_by_name = {node.name(): node for node in self.all_nodes()}
+            l_nodes = {name: node for name, node in nodes_by_name.items()
+                       if self._right_side_name(name) and not isinstance(node, ConstraintNode)}
 
             if not l_nodes:
-                print("No left side nodes (l_) found")
+                print("No left side nodes (l_ / L_) found")
+                QtWidgets.QMessageBox.information(
+                    self.widget, "Build r_ from l_", "No left side nodes (names starting with l_ or L_) were found.")
                 return
 
             # Existing l_ r_
@@ -15452,95 +15803,80 @@ class CustomNodeGraph(NodeGraph):
             existing_r_collider_settings = {}
             # Save existing r_
             existing_r_mesh_settings = {}
-            for node in self.all_nodes():
-                node_name = node.name()
-                if node_name.startswith('r_'):
-                    # R_ l_ check
-                    corresponding_l_name = node_name.replace('r_', 'l_', 1)
-                    if corresponding_l_name in l_nodes:
-                        existing_r_nodes[node_name] = node
-                        print(f"Found existing right node: {node_name} (corresponds to {corresponding_l_name})")
-                        
-                        # Save r_
-                        collider_settings = {}
-                        import copy
-                        # Save colliders
-                        if hasattr(node, 'colliders') and node.colliders:
-                            collider_settings['colliders'] = copy.deepcopy(node.colliders)
+            for corresponding_l_name in l_nodes:
+                node_name = self._right_side_name(corresponding_l_name)
+                node = nodes_by_name.get(node_name)
+                if node is not None:
+                    existing_r_nodes[node_name] = node
+                    print(f"Found existing right node: {node_name} (corresponds to {corresponding_l_name})")
+                    
+                    # Save r_
+                    collider_settings = {}
+                    # Save colliders
+                    if hasattr(node, 'colliders') and node.colliders:
+                        collider_settings['colliders'] = copy.deepcopy(node.colliders)
 
-                        if collider_settings:
-                            existing_r_collider_settings[corresponding_l_name] = collider_settings
-                            print(f"  Saved collider settings for {node_name}")
-                            if 'colliders' in collider_settings:
-                                print(f"    Saved {len(collider_settings['colliders'])} collider(s) in new format")
-                        
-                        # Save existing mesh
-                        mesh_settings = {}
-                        if hasattr(node, 'stl_file') and node.stl_file:
-                            mesh_settings['stl_file'] = node.stl_file
-                            print(f"  Saved existing mesh file for {node_name}: {node.stl_file}")
-                        if hasattr(node, 'mesh_scale'):
-                            mesh_settings['mesh_scale'] = node.mesh_scale.copy() if hasattr(node.mesh_scale, 'copy') else node.mesh_scale
-                        if hasattr(node, 'visual_origin') and node.visual_origin:
-                            import copy
-                            mesh_settings['visual_origin'] = copy.deepcopy(node.visual_origin)
-                        if hasattr(node, 'is_mesh_reversed'):
-                            mesh_settings['is_mesh_reversed'] = node.is_mesh_reversed
-                            print(f"  Saved is_mesh_reversed flag: {node.is_mesh_reversed}")
-                        
-                        if mesh_settings:
-                            existing_r_mesh_settings[corresponding_l_name] = mesh_settings
-                            print(f"  Saved mesh settings for {node_name}")
+                    if collider_settings:
+                        existing_r_collider_settings[corresponding_l_name] = collider_settings
+                        print(f"  Saved collider settings for {node_name}")
+                        if 'colliders' in collider_settings:
+                            print(f"    Saved {len(collider_settings['colliders'])} collider(s) in new format")
+                    
+                    # Save existing mesh
+                    mesh_settings = {}
+                    if hasattr(node, 'stl_file') and node.stl_file:
+                        mesh_settings['stl_file'] = node.stl_file
+                        print(f"  Saved existing mesh file for {node_name}: {node.stl_file}")
+                    if hasattr(node, 'mesh_scale'):
+                        mesh_settings['mesh_scale'] = node.mesh_scale.copy() if hasattr(node.mesh_scale, 'copy') else node.mesh_scale
+                    if hasattr(node, 'visual_origin') and node.visual_origin:
+                        mesh_settings['visual_origin'] = copy.deepcopy(node.visual_origin)
+                    if hasattr(node, 'is_mesh_reversed'):
+                        mesh_settings['is_mesh_reversed'] = node.is_mesh_reversed
+                        print(f"  Saved is_mesh_reversed flag: {node.is_mesh_reversed}")
+                    
+                    if mesh_settings:
+                        existing_r_mesh_settings[corresponding_l_name] = mesh_settings
+                        print(f"  Saved mesh settings for {node_name}")
+
+            missing_r_names = [self._right_side_name(name) for name in l_nodes
+                               if self._right_side_name(name) not in existing_r_nodes]
+            print(f"Missing right nodes: {missing_r_names}")
+
+            # Remember what the existing right nodes have and the left side cannot tell
+            existing_r_state = {name: self._record_right_node(node, existing_r_nodes.values())
+                                for name, node in existing_r_nodes.items()}
+
+            # New parts follow the joint direction convention of the existing pairs:
+            # X/Z axes either point the same way on both sides or are mirrored (Reverse)
+            direction_pairs = [
+                bool(l_node.axis_reversed) != existing_r_state[self._right_side_name(name)]['axis_reversed']
+                for name, l_node in l_nodes.items()
+                if self._right_side_name(name) in existing_r_state and l_node.rotation_axis in (0, 2)]
+            mirror_axis_direction = sum(direction_pairs) * 2 > len(direction_pairs)
 
             # Remove existing
             for r_node in existing_r_nodes.values():
                 print(f"Removing existing node: {r_node.name()}")
                 self.remove_node(r_node)
-            
-            # Check r_
-            remaining_r_nodes = []
-            for node in self.all_nodes():
-                node_name = node.name()
-                if node_name.startswith('r_'):
-                    corresponding_l_name = node_name.replace('r_', 'l_', 1)
-                    if corresponding_l_name in l_nodes:
-                        remaining_r_nodes.append(node)
-            
-            if remaining_r_nodes:
-                print(f"Warning: Found {len(remaining_r_nodes)} remaining r_ nodes after deletion, removing them...")
-                for r_node in remaining_r_nodes:
-                    print(f"Removing remaining node: {r_node.name()}")
-                    self.remove_node(r_node)
 
-            # Compute r_
-            # Get existing node
-            max_x = -float('inf')
-            min_x = float('inf')
-            for node in self.all_nodes():
-                pos = node.pos()
-                x = pos.x() if hasattr(pos, 'x') else pos[0]
-                max_x = max(max_x, x)
-                min_x = min(min_x, x)
-
-            # Get l_
-            l_min_x = float('inf')
-            l_max_x = -float('inf')
-            for l_node in l_nodes.values():
-                pos = l_node.pos()
-                x = pos.x() if hasattr(pos, 'x') else pos[0]
-                l_min_x = min(l_min_x, x)
-                l_max_x = max(l_max_x, x)
-
-            # Compute offset r_
-            # 200
-            x_offset = max_x - l_min_x + 200
-
-            print(f"Positioning r_ nodes with X offset: {x_offset}")
+            # Offset from a left node to its right node in the graph: follow the existing
+            # pairs, or put the whole right side to the right of everything
+            existing_offsets = [
+                (state['pos'][0] - l_node.pos()[0], state['pos'][1] - l_node.pos()[1])
+                for l_node, state in ((l_node, existing_r_state.get(self._right_side_name(name)))
+                                      for name, l_node in l_nodes.items()) if state]
+            if existing_offsets:
+                default_offset = tuple(sum(v) / len(existing_offsets) for v in zip(*existing_offsets))
+            else:
+                default_offset = (max(node.pos()[0] for node in self.all_nodes()) + 300
+                                  - min(node.pos()[0] for node in l_nodes.values()), 0.0)
 
             # Create TODO
             l_to_r_mapping = {}
             for l_name, l_node in l_nodes.items():
-                r_name = l_name.replace('l_', 'r_', 1)
+                r_name = self._right_side_name(l_name)
+                r_state = existing_r_state.get(r_name)
 
                 print(f"\nCreating {r_name} from {l_name}")
                 # Get __identifier__
@@ -15551,15 +15887,8 @@ class CustomNodeGraph(NodeGraph):
 
                 print(f"  Node type: {node_type}")
 
-                # Compute position offset l_ X
                 l_pos = l_node.pos()
-                # Pos list qpointf qpointf
-                if isinstance(l_pos, list):
-                    # Apply l_
-                    r_pos = QtCore.QPointF(l_pos[0] + x_offset, l_pos[1])
-                else:
-                    # Apply l_
-                    r_pos = QtCore.QPointF(l_pos.x() + x_offset, l_pos.y())
+                r_pos = QtCore.QPointF(l_pos[0] + default_offset[0], l_pos[1] + default_offset[1])
 
                 print(f"  Position: ({r_pos.x()}, {r_pos.y()})")
 
@@ -15597,26 +15926,16 @@ class CustomNodeGraph(NodeGraph):
                         )
                         print(f"  Calculated is_mesh_reversed flag: {r_node.is_mesh_reversed}")
                     
-                    # Show existing mesh 3D
-                    if hasattr(self, 'stl_viewer') and self.stl_viewer:
-                        try:
-                            self.stl_viewer.load_stl_for_node(r_node)
-                            print(f"  Loaded existing mesh for {r_name}")
-                        except Exception as e:
-                            print(f"  Warning: Could not load existing mesh for {r_name}: {str(e)}")
                 elif hasattr(l_node, 'stl_file') and l_node.stl_file:
                     # Existing mesh r_
                     stl_file = l_node.stl_file
                     
                     # R_
-                    if stl_file and 'l_' in os.path.basename(stl_file):
-                        # Generate l_ r_
-                        r_stl_file = stl_file.replace('/l_', '/r_').replace('\\l_', '\\r_')
-                        # L_
-                        dirname = os.path.dirname(r_stl_file)
-                        basename = os.path.basename(r_stl_file)
-                        basename = basename.replace('l_', 'r_', 1)
-                        r_stl_file = os.path.join(dirname, basename)
+                    if stl_file and ('l_' in os.path.basename(stl_file) or self._right_side_name(os.path.basename(stl_file))):
+                        # l_ -> r_ (only the prefix when there is one)
+                        dirname, basename = os.path.split(stl_file)
+                        r_basename = self._right_side_name(basename) or basename.replace('l_', 'r_', 1)
+                        r_stl_file = os.path.join(dirname, r_basename)
                         
                         # Confirm r_
                         if os.path.exists(r_stl_file):
@@ -15624,27 +15943,13 @@ class CustomNodeGraph(NodeGraph):
                             r_mesh_found = True
                             print(f"  Found r_ mesh file: {r_stl_file}")
                             
-                            # 3d
-                            if hasattr(self, 'stl_viewer') and self.stl_viewer:
-                                try:
-                                    self.stl_viewer.load_stl_for_node(r_node)
-                                    print(f"  Loaded r_ mesh for {r_name}")
-                                except Exception as e:
-                                    print(f"  Warning: Could not load r_ mesh for {r_name}: {str(e)}")
-                    
+
                     # R_ l_ mesh
                     if not r_mesh_found:
                         # L_ mesh mesh_scale process
                         r_node.stl_file = stl_file
                         print(f"  r_ mesh not found, using l_ mesh with mirroring: {stl_file}")
                         
-                        # 3d
-                        if hasattr(self, 'stl_viewer') and self.stl_viewer:
-                            try:
-                                self.stl_viewer.load_stl_for_node(r_node)
-                                print(f"  Loaded l_ mesh (mirrored) for {r_name}")
-                            except Exception as e:
-                                print(f"  Warning: Could not load l_ mesh for {r_name}: {str(e)}")
 
                 # Todo
                 if hasattr(l_node, 'volume_value'):
@@ -15742,9 +16047,15 @@ class CustomNodeGraph(NodeGraph):
                         if 'rpy' not in r_node.inertial_origin and 'rpy' in l_node.inertial_origin:
                             r_node.inertial_origin['rpy'] = l_node.inertial_origin['rpy'].copy()
                 if hasattr(l_node, 'node_color'):
-                    r_node.node_color = l_node.node_color
+                    r_node.node_color = list(l_node.node_color)
                 if hasattr(l_node, 'rotation_axis'):
                     r_node.rotation_axis = l_node.rotation_axis
+                    r_node.axis_reversed = bool(getattr(l_node, 'axis_reversed', False))
+                    if r_state and r_state['rotation_axis'] == l_node.rotation_axis:
+                        r_node.axis_reversed = r_state['axis_reversed']
+                    elif mirror_axis_direction and l_node.rotation_axis in (0, 2):
+                        r_node.axis_reversed = not r_node.axis_reversed
+                r_node.slide_axis = getattr(l_node, 'slide_axis', 0)
 
                 # Body angle: for left-right (Y-plane) mirroring, negate roll (X)
                 # and yaw (Z) components; pitch (Y) stays the same. This keeps
@@ -15760,12 +16071,11 @@ class CustomNodeGraph(NodeGraph):
                 # Mesh scale visual origin process mesh visual
                 # Existing mesh r_
                 # R_
-                if l_name not in existing_r_mesh_settings and not r_mesh_found:
+                if 'stl_file' not in existing_r_mesh_settings.get(l_name, {}) and not r_mesh_found:
                     # R_ l_ mesh
-                    # Mesh scale mesh y
-                    if hasattr(l_node, 'mesh_scale'):
-                        r_node.mesh_scale = [l_node.mesh_scale[0], -l_node.mesh_scale[1], l_node.mesh_scale[2]]
-                        print(f"  Copied mesh_scale with Y-axis mirrored: {l_node.mesh_scale} -> {r_node.mesh_scale}")
+                    # Mirror the mesh in Y (nodes without mesh_scale use 1, 1, 1)
+                    scale = getattr(l_node, 'mesh_scale', None) or [1.0, 1.0, 1.0]
+                    r_node.mesh_scale = [scale[0], -scale[1], scale[2]]
 
                     # Visual origin visual y
                     if hasattr(l_node, 'visual_origin') and l_node.visual_origin:
@@ -15775,17 +16085,18 @@ class CustomNodeGraph(NodeGraph):
                             r_node.visual_origin['xyz'] = [xyz[0], -xyz[1], xyz[2]]
                             print(f"  Copied visual_origin xyz with Y mirrored: {xyz} -> {r_node.visual_origin['xyz']}")
                         if 'rpy' in l_node.visual_origin:
-                            r_node.visual_origin['rpy'] = l_node.visual_origin['rpy'].copy()
+                            rpy = l_node.visual_origin['rpy']
+                            r_node.visual_origin['rpy'] = [0.0 - rpy[0], rpy[1], 0.0 - rpy[2]]
                             print(f"  Copied visual_origin rpy: {r_node.visual_origin['rpy']}")
                 elif r_mesh_found:
                     # R_ mesh_scale visual_origin
                     if hasattr(l_node, 'mesh_scale'):
                         r_node.mesh_scale = l_node.mesh_scale.copy() if hasattr(l_node.mesh_scale, 'copy') else l_node.mesh_scale
                         print(f"  Copied mesh_scale (no mirroring): {r_node.mesh_scale}")
+                    # The r_ mesh is already mirrored, its place is not
                     if hasattr(l_node, 'visual_origin') and l_node.visual_origin:
-                        import copy
-                        r_node.visual_origin = copy.deepcopy(l_node.visual_origin)
-                        print(f"  Copied visual_origin (no mirroring): {r_node.visual_origin}")
+                        r_node.visual_origin = self._mirrored_point({'xyz': [0.0, 0.0, 0.0], **l_node.visual_origin})
+                        r_node.visual_origin.pop('name', None)
                 
                 # Mesh_scale visual_origin
                 r_node.is_mesh_reversed = is_mesh_reversed_check(
@@ -15795,22 +16106,16 @@ class CustomNodeGraph(NodeGraph):
                 if r_node.is_mesh_reversed:
                     print(f"  Set is_mesh_reversed flag to True for {r_name} (for MJCF export)")
 
-                # Joint limits: swap and negate for Roll(0) or Yaw(2) axes
-                if hasattr(l_node, 'joint_lower') and hasattr(l_node, 'joint_upper'):
-                    rotation_axis = getattr(l_node, 'rotation_axis', 1)  # Default to Pitch if not set
-                    if rotation_axis == 0 or rotation_axis == 2:  # Roll or Yaw
-                        # Swap lower and upper, and negate for left-right symmetry
-                        # Example: lower=-10, upper=190 -> lower=-190, upper=10
-                        r_node.joint_lower = -l_node.joint_upper
-                        r_node.joint_upper = -l_node.joint_lower
-                        print(f"  Swapped and negated joint limits for {['Roll', 'Pitch', 'Yaw'][rotation_axis]} axis: {_xf(l_node.joint_lower)},{_xf(l_node.joint_upper)} -> {_xf(r_node.joint_lower)},{_xf(r_node.joint_upper)}")
-                    else:  # Pitch or other
-                        r_node.joint_lower = l_node.joint_lower
-                        r_node.joint_upper = l_node.joint_upper
-                elif hasattr(l_node, 'joint_lower'):
-                    r_node.joint_lower = l_node.joint_lower
-                elif hasattr(l_node, 'joint_upper'):
-                    r_node.joint_upper = l_node.joint_upper
+                # Joint limits: the same pose on both sides, seen from each joint direction.
+                # Stored angle limits include body_angle.
+                joint_sign = self._mirrored_joint_sign(l_node, r_node)
+                axis_id = l_node.rotation_axis
+                l_offset = l_node.body_angle[axis_id] if axis_id in (0, 1, 2) else 0.0
+                r_offset = r_node.body_angle[axis_id] if axis_id in (0, 1, 2) else 0.0
+                r_node.joint_lower, r_node.joint_upper = sorted(
+                    joint_sign * (limit - l_offset) + r_offset for limit in (l_node.joint_lower, l_node.joint_upper))
+                r_node.slide_lower, r_node.slide_upper = sorted(
+                    joint_sign * limit for limit in (l_node.slide_lower, l_node.slide_upper))
                 if hasattr(l_node, 'joint_effort'):
                     r_node.joint_effort = l_node.joint_effort
                 if hasattr(l_node, 'joint_velocity'):
@@ -15819,6 +16124,8 @@ class CustomNodeGraph(NodeGraph):
                     r_node.joint_damping = l_node.joint_damping
                 if hasattr(l_node, 'joint_stiffness'):
                     r_node.joint_stiffness = l_node.joint_stiffness
+                r_node.joint_kv = getattr(l_node, 'joint_kv', DEFAULT_DAMPING_KV)
+                r_node.backlash_preset = getattr(l_node, 'backlash_preset', 0)
                 if hasattr(l_node, 'joint_margin'):
                     r_node.joint_margin = l_node.joint_margin
                 if hasattr(l_node, 'joint_armature'):
@@ -15831,13 +16138,16 @@ class CustomNodeGraph(NodeGraph):
                     r_node.hide_mesh = l_node.hide_mesh
                 if hasattr(l_node, 'is_free_joint'):
                     r_node.is_free_joint = l_node.is_free_joint
+                # Only one side may have the motor (e.g. both shoulders on one gear pair)
+                if r_state and r_state['motor']['is_free_joint'] != r_node.is_free_joint:
+                    for attr, value in r_state['motor'].items():
+                        setattr(r_node, attr, value)
 
                 # Apply existing r_
                 if l_name in existing_r_collider_settings:
                     # Existing r_
                     collider_settings = existing_r_collider_settings[l_name]
                     print(f"  Applying existing r_ collider settings for {r_name}")
-                    import copy
 
                     # : colliders
                     # Enable check type None type: None
@@ -15851,7 +16161,6 @@ class CustomNodeGraph(NodeGraph):
                         print(f"    Restored {len(r_node.colliders)} collider(s) from saved settings")
                 else:
                     # Existing l_ l_ r_
-                    import copy
 
                     # L_ l_ r_ transform : colliders
                     # Enable check type None type: None
@@ -15883,11 +16192,16 @@ class CustomNodeGraph(NodeGraph):
                                 if 'rotation' in data and len(data['rotation']) == 3:
                                     r = data['rotation']
                                     data['rotation'] = [-r[0], r[1], -r[2]]
-                            # Rewrite mesh path l_ -> r_
-                            if collider.get('mesh') and 'l_' in collider['mesh']:
-                                original_mesh = collider['mesh']
-                                collider['mesh'] = original_mesh.replace('l_', 'r_', 1)
-                                print(f"    Collider mesh path converted: {original_mesh} -> {collider['mesh']}")
+                            # Use the r_ mesh when it exists, otherwise mirror the l_ mesh
+                            if collider.get('mesh'):
+                                mesh_dir, mesh_name = os.path.split(collider['mesh'])
+                                r_mesh_name = self._right_side_name(mesh_name)
+                                r_mesh = os.path.join(mesh_dir, r_mesh_name) if r_mesh_name else None
+                                if r_mesh and os.path.exists(r_mesh):
+                                    collider['mesh'] = r_mesh
+                                else:
+                                    scale = collider.get('mesh_scale') or [1.0, 1.0, 1.0]
+                                    collider['mesh_scale'] = [scale[0], -scale[1], scale[2]]
                         print(f"  Copied and mirrored {len(r_node.colliders)} collider(s) from l_ node")
 
                     # Apply Collider
@@ -15955,14 +16269,7 @@ class CustomNodeGraph(NodeGraph):
                             r_node.remove_output()
                             print(f"  Removed output port from {r_name} (now {len(r_node.output_ports())} ports)")
 
-                    r_node.points = []
-                    for point in l_node.points:
-                        r_point = point.copy()
-                        # Y
-                        if 'xyz' in r_point:
-                            xyz = r_point['xyz']
-                            r_point['xyz'] = [xyz[0], -xyz[1], xyz[2]]
-                        r_node.points.append(r_point)
+                    r_node.points = [self._mirrored_point(point) for point in l_node.points]
 
                     # Update cumulative_coords
                     if hasattr(r_node, 'cumulative_coords'):
@@ -15970,324 +16277,26 @@ class CustomNodeGraph(NodeGraph):
                         for i in range(len(r_node.points)):
                             r_node.cumulative_coords.append({'point_index': i, 'xyz': [0, 0, 0]})
 
+                if self.stl_viewer and r_node.stl_file:
+                    self.stl_viewer.load_stl_for_node(r_node, show_progress=False)
+
                 print(f"  Created {r_name} successfully")
 
-            # Connect TODO
-            print("\nMirroring connections...")
-            connection_count = 0
-            failed_connections = []
+            problems = self._connect_right_side(l_to_r_mapping, existing_r_state)
+
+            # Keep the place of existing nodes; put new ones relative to their parent
+            def offset_of(l_node):
+                state = existing_r_state.get(self._right_side_name(l_node.name()))
+                if state:
+                    return state['pos'][0] - l_node.pos()[0], state['pos'][1] - l_node.pos()[1]
+                l_parent = self._get_parent_node(l_node)
+                return offset_of(l_parent) if l_parent in l_to_r_mapping else default_offset
 
             for l_node, r_node in l_to_r_mapping.items():
-                # Connect TODO
-                for port_idx, output_port in enumerate(l_node.output_ports()):
-                    for connected_port in output_port.connected_ports():
-                        connected_node = connected_port.node()
-                        connected_node_name = connected_node.name()
+                offset = offset_of(l_node)
+                r_node.set_pos(l_node.pos()[0] + offset[0], l_node.pos()[1] + offset[1])
 
-                        # R_
-                        r_connected_node = None
-
-                        # 1 l_ if 1.
-                        if connected_node in l_to_r_mapping:
-                            r_connected_node = l_to_r_mapping[connected_node]
-                            print(f"  Found in mapping: {connected_node_name} -> {r_connected_node.name()}")
-
-                        # 2 r_ if 2. l_
-                        elif connected_node_name.startswith('r_'):
-                            # R_ l_
-                            import re
-                            # Remove TODO
-                            base_name = re.sub(r'\s+\d+$', '', connected_node_name)
-                            l_version_name = base_name.replace('r_', 'l_', 1)
-
-                            # Todo
-                            for l_n, r_n in l_to_r_mapping.items():
-                                if l_n.name() == l_version_name:
-                                    r_connected_node = r_n
-                                    print(f"  Found r_ node {connected_node_name} -> using r_ version: {r_n.name()}")
-                                    break
-
-                            # Name
-                            if r_connected_node is None:
-                                l_version_name_original = connected_node_name.replace('r_', 'l_', 1)
-                                for l_n, r_n in l_to_r_mapping.items():
-                                    if l_n.name() == l_version_name_original:
-                                        r_connected_node = r_n
-                                        print(f"  Found r_ node {connected_node_name} (exact match) -> using r_ version: {r_n.name()}")
-                                        break
-
-                        # 3 name 3.
-                        if r_connected_node is None:
-                            # L_ r_
-                            target_name = connected_node_name.replace('l_', 'r_', 1) if 'l_' in connected_node_name else 'r_' + connected_node_name
-                            for node in self.all_nodes():
-                                if node.name() == target_name:
-                                    r_connected_node = node
-                                    print(f"  Found by name search: {target_name}")
-                                    break
-
-                        if r_connected_node:
-                            # Get TODO
-                            if port_idx < len(r_node.output_ports()):
-                                r_output_port = r_node.output_ports()[port_idx]
-
-                                # Confirm TODO
-                                if not r_connected_node.input_ports():
-                                    print(f"  Warning: {r_connected_node.name()} has no input ports")
-                                    failed_connections.append(f"{r_node.name()}.{r_output_port.name()} -> {r_connected_node.name()} (no input port)")
-                                    continue
-
-                                r_input_port = r_connected_node.input_ports()[0]
-
-                                # Check
-                                if r_input_port in r_output_port.connected_ports():
-                                    print(f"  Already connected: {r_node.name()}.{r_output_port.name()} -> {r_connected_node.name()}.{r_input_port.name()}")
-                                    connection_count += 1
-                                    continue
-
-                                # Connect TODO
-                                try:
-                                    print(f"  Connecting {r_node.name()}.{r_output_port.name()} -> {r_connected_node.name()}.{r_input_port.name()}")
-                                    r_output_port.connect_to(r_input_port)
-                                    connection_count += 1
-                                    print(f"    ✓ Successfully connected")
-                                except Exception as e:
-                                    error_msg = f"{r_node.name()}.{r_output_port.name()} -> {r_connected_node.name()}.{r_input_port.name()}: {str(e)}"
-                                    failed_connections.append(error_msg)
-                                    print(f"    ✗ Failed to connect: {str(e)}")
-                            else:
-                                error_msg = f"{r_node.name()} port {port_idx} out of range (has {len(r_node.output_ports())} ports)"
-                                failed_connections.append(error_msg)
-                                print(f"  Warning: {error_msg}")
-                        else:
-                            # R_
-                            error_msg = f"{r_node.name()}.out_{port_idx+1} -> {connected_node_name}: No corresponding r_ node found"
-                            failed_connections.append(error_msg)
-                            print(f"  Warning: {error_msg}")
-
-            print(f"\nConnection summary: {connection_count} connections established")
-            if failed_connections:
-                print(f"Failed connections ({len(failed_connections)}):")
-                for fc in failed_connections:
-                    print(f"  - {fc}")
-
-            # Connect r_ l_
-            print("\nConnecting orphaned r_ nodes to parent nodes...")
-            orphan_connection_count = 0
-            for l_node, r_node in l_to_r_mapping.items():
-                # Check r_
-                r_input_ports = r_node.input_ports()
-                is_orphaned = True
-                if r_input_ports:
-                    for input_port in r_input_ports:
-                        if input_port.connected_ports():
-                            is_orphaned = False
-                            break
-                
-                if is_orphaned:
-                    print(f"  Found orphaned r_ node: {r_node.name()}")
-                    
-                    # L_
-                    l_input_ports = l_node.input_ports()
-                    l_parent_node = None
-                    l_parent_port_idx = None
-                    l_connected_point_idx = None
-                    l_connected_point_xyz = None
-                    
-                    if l_input_ports:
-                        for input_port in l_input_ports:
-                            connected_ports = input_port.connected_ports()
-                            if connected_ports:
-                                l_parent_port = connected_ports[0]
-                                l_parent_node = l_parent_port.node()
-                                # Confirm port
-                                parent_output_ports = l_parent_node.output_ports()
-                                for port_idx, output_port in enumerate(parent_output_ports):
-                                    if output_port == l_parent_port:
-                                        l_parent_port_idx = port_idx
-                                        # Port
-                                        if hasattr(l_parent_node, 'points') and l_parent_node.points:
-                                            if port_idx < len(l_parent_node.points):
-                                                l_connected_point_idx = port_idx
-                                                l_connected_point_xyz = l_parent_node.points[port_idx].get('xyz', [0, 0, 0])
-                                                break
-                                        break
-                                break
-                    
-                    if l_parent_node and l_parent_node.name().startswith('l_'):
-                        # If l_ r_
-                        l_parent_name = l_parent_node.name()
-                        r_parent_name = l_parent_name.replace('l_', 'r_', 1)
-                        r_parent_node = None
-                        for node in self.all_nodes():
-                            if node.name() == r_parent_name:
-                                r_parent_node = node
-                                break
-                        
-                        if r_parent_node:
-                            print(f"    Found r_ parent node: {r_parent_name}")
-                            
-                            # Points x z y
-                            if hasattr(r_parent_node, 'points') and r_parent_node.points and l_connected_point_xyz:
-                                target_point_idx = None
-                                l_x, l_y, l_z = l_connected_point_xyz
-                                
-                                for point_idx, point in enumerate(r_parent_node.points):
-                                    point_xyz = point.get('xyz', [0, 0, 0])
-                                    r_x, r_y, r_z = point_xyz
-                                    
-                                    # X z y check 1e-6
-                                    if (abs(r_x - l_x) < 1e-6 and 
-                                        abs(r_z - l_z) < 1e-6 and 
-                                        abs(r_y + l_y) < 1e-6):
-                                        target_point_idx = point_idx
-                                        print(f"    Found matching point at index {point_idx}: xyz=({_xf(r_x)}, {_xf(r_y)}, {_xf(r_z)}) (l_ point: ({_xf(l_x)}, {_xf(l_y)}, {_xf(l_z)}))")
-                                        break
-                                
-                                if target_point_idx is not None:
-                                    # Get TODO
-                                    if target_point_idx < len(r_parent_node.output_ports()):
-                                        r_parent_output_port = r_parent_node.output_ports()[target_point_idx]
-                                        
-                                        # Get r_
-                                        if r_node.input_ports():
-                                            r_input_port = r_node.input_ports()[0]
-                                            
-                                            # Check
-                                            if r_input_port in r_parent_output_port.connected_ports():
-                                                print(f"    Already connected: {r_parent_name}.out_{target_point_idx+1} -> {r_node.name()}")
-                                                orphan_connection_count += 1
-                                            else:
-                                                # Connect TODO
-                                                try:
-                                                    print(f"    Connecting {r_parent_name}.out_{target_point_idx+1} -> {r_node.name()}")
-                                                    r_parent_output_port.connect_to(r_input_port)
-                                                    orphan_connection_count += 1
-                                                    print(f"      ✓ Successfully connected orphaned r_ node")
-                                                except Exception as e:
-                                                    print(f"      ✗ Failed to connect: {str(e)}")
-                                        else:
-                                            print(f"    Warning: {r_node.name()} has no input ports")
-                                    else:
-                                        print(f"    Warning: Parent node {r_parent_name} has no output port at index {target_point_idx}")
-                                else:
-                                    print(f"    No matching point found (x,z same, y negated) for l_ point ({_xf(l_x)}, {_xf(l_y)}, {_xf(l_z)})")
-                            else:
-                                print(f"    Warning: Parent node {r_parent_name} has no points or l_ point info not available")
-                        else:
-                            print(f"    Warning: Could not find r_ parent node: {r_parent_name}")
-                    elif l_parent_node:
-                        # Base_link l_
-                        print(f"    l_ parent node is not l_ system: {l_parent_node.name()}")
-                        
-                        # Points x z y
-                        if hasattr(l_parent_node, 'points') and l_parent_node.points and l_connected_point_xyz:
-                            target_point_idx = None
-                            l_x, l_y, l_z = l_connected_point_xyz
-                            
-                            for point_idx, point in enumerate(l_parent_node.points):
-                                point_xyz = point.get('xyz', [0, 0, 0])
-                                p_x, p_y, p_z = point_xyz
-                                
-                                # X z y check 1e-6
-                                if (abs(p_x - l_x) < 1e-6 and 
-                                    abs(p_z - l_z) < 1e-6 and 
-                                    abs(p_y + l_y) < 1e-6):
-                                    target_point_idx = point_idx
-                                    print(f"    Found matching point at index {point_idx}: xyz=({_xf(p_x)}, {_xf(p_y)}, {_xf(p_z)}) (l_ point: ({_xf(l_x)}, {_xf(l_y)}, {_xf(l_z)}))")
-                                    break
-                            
-                            if target_point_idx is not None:
-                                # Get TODO
-                                if target_point_idx < len(l_parent_node.output_ports()):
-                                    parent_output_port = l_parent_node.output_ports()[target_point_idx]
-                                    
-                                    # Get r_
-                                    if r_node.input_ports():
-                                        r_input_port = r_node.input_ports()[0]
-                                        
-                                        # Check
-                                        if r_input_port in parent_output_port.connected_ports():
-                                            print(f"    Already connected: {l_parent_node.name()}.out_{target_point_idx+1} -> {r_node.name()}")
-                                            orphan_connection_count += 1
-                                        else:
-                                            # Connect TODO
-                                            try:
-                                                print(f"    Connecting {l_parent_node.name()}.out_{target_point_idx+1} -> {r_node.name()}")
-                                                parent_output_port.connect_to(r_input_port)
-                                                orphan_connection_count += 1
-                                                print(f"      ✓ Successfully connected orphaned r_ node")
-                                            except Exception as e:
-                                                print(f"      ✗ Failed to connect: {str(e)}")
-                                else:
-                                    print(f"    Warning: Parent node {l_parent_node.name()} has no output port at index {target_point_idx}")
-                            else:
-                                print(f"    No matching point found (x,z same, y negated) for l_ point ({_xf(l_x)}, {_xf(l_y)}, {_xf(l_z)})")
-                        else:
-                            print(f"    Warning: Parent node {l_parent_node.name()} has no points or l_ point info not available")
-                    else:
-                        print(f"    l_ node {l_node.name()} has no parent node")
-            
-            if orphan_connection_count > 0:
-                print(f"  Connected {orphan_connection_count} orphaned r_ nodes to parent nodes")
-
-            # R_ l_
-            print("\nRearranging r_ nodes with mirrored layout from l_ nodes...")
-            if l_to_r_mapping:
-                # Compute l_
-                l_positions = {}
-                l_min_x = float('inf')
-                l_max_x = -float('inf')
-                l_min_y = float('inf')
-                l_max_y = -float('inf')
-
-                for l_node in l_to_r_mapping.keys():
-                    l_pos = l_node.pos()
-                    x = l_pos.x() if hasattr(l_pos, 'x') else l_pos[0]
-                    y = l_pos.y() if hasattr(l_pos, 'y') else l_pos[1]
-                    l_positions[l_node] = (x, y)
-                    l_min_x = min(l_min_x, x)
-                    l_max_x = max(l_max_x, x)
-                    l_min_y = min(l_min_y, y)
-                    l_max_y = max(l_max_y, y)
-
-                print(f"  l_ bounding box: X({_xf(l_min_x)}, {_xf(l_max_x)}), Y({_xf(l_min_y)}, {_xf(l_max_y)})")
-
-                # Compute existing r_
-                all_min_x = float('inf')
-                all_max_x = -float('inf')
-                all_min_y = float('inf')
-                all_max_y = -float('inf')
-
-                for node in self.all_nodes():
-                    # R_
-                    if node not in l_to_r_mapping.values():
-                        node_pos = node.pos()
-                        x = node_pos.x() if hasattr(node_pos, 'x') else node_pos[0]
-                        y = node_pos.y() if hasattr(node_pos, 'y') else node_pos[1]
-                        all_min_x = min(all_min_x, x)
-                        all_max_x = max(all_max_x, x)
-                        all_min_y = min(all_min_y, y)
-                        all_max_y = max(all_max_y, y)
-
-                # Compute r_
-                # 300
-                r_base_x = all_max_x + 300
-                r_base_y = l_min_y  # l_Y
-
-                print(f"  r_ base position: ({_xf(r_base_x)}, {_xf(r_base_y)})")
-
-                # R_ l_
-                for l_node, r_node in l_to_r_mapping.items():
-                    l_x, l_y = l_positions[l_node]
-                    # Compute l_
-                    rel_x = l_x - l_min_x
-                    rel_y = l_y - l_min_y
-                    # Compute r_
-                    new_x = r_base_x + rel_x
-                    new_y = r_base_y + rel_y
-                    r_node.set_pos(new_x, new_y)
-                    print(f"  Repositioned {r_node.name()} to ({_xf(new_x)}, {_xf(new_y)}) (offset: {_xf(rel_x)}, {_xf(rel_y)})")
+            problems += self._mirror_constraints(l_to_r_mapping)
 
             # Position
             self.recalculate_all_positions()
@@ -16319,12 +16328,21 @@ class CustomNodeGraph(NodeGraph):
                 # Update 3D view
                 self.stl_viewer.render_to_image()
 
-            print(f"\nSuccessfully created {len(l_to_r_mapping)} right side nodes from left side")
+            lines = [f"Right side nodes built: {len(l_to_r_mapping)}",
+                     f"Missing parts added: {len(missing_r_names)}"]
+            lines += [f"  {name}" for name in missing_r_names[:20]]
+            if len(missing_r_names) > 20:
+                lines.append(f"  ... and {len(missing_r_names) - 20} more")
+            if problems:
+                lines += ["", "Please check:"] + [f"  {problem}" for problem in problems]
+            print("\n" + "\n".join(lines))
+            show = QtWidgets.QMessageBox.warning if problems else QtWidgets.QMessageBox.information
+            show(self.widget, "Build r_ from l_", "\n".join(lines))
 
         except Exception as e:
             print(f"Error building right side from left side: {str(e)}")
-            import traceback
             traceback.print_exc()
+            QtWidgets.QMessageBox.critical(self.widget, "Build r_ from l_", f"The right side could not be built:\n{e}")
 
     def disconnect_ports(self, from_port, to_port):
         """textーtext"""
@@ -16400,7 +16418,7 @@ class CustomNodeGraph(NodeGraph):
         try:
             origin_xyz, origin_rpy = self._get_port_origin(parent_node, child_node)
             axis_id = info['axis_id']
-            axis_vec = [[1, 0, 0], [0, 1, 0], [0, 0, 1]][axis_id]
+            axis_vec = joint_axis_vector(child_node)
             backlash_rad = info['backlash_rad']
             damping = info['damping']
 
@@ -16472,6 +16490,29 @@ class CustomNodeGraph(NodeGraph):
             # Safety net: emit the plain joint so the export doesn't lose the connection.
             self._write_joint(file, parent_node, child_node)
 
+    def _write_urdf_mimic(self, file, child_node):
+        """Write <mimic> when the joint follows another joint through a GearNode"""
+        for gear in gears_connected_to(child_node, 'follower'):
+            problem = gear.problem()
+            driver = gear.driver_node()
+            driver_parent = None if problem else self._get_parent_node(driver)
+            if driver_parent is None:
+                print(f"Warning: GearNode '{gear.name()}' skipped: {problem or 'driver has no parent'}")
+                continue
+            driver_joint_name = self._export_urdf_joint_name(driver_parent, driver)
+            file.write(f'    <mimic joint="{_xa(driver_joint_name)}" '
+                       f'multiplier="{format_float_no_exp(gear.gear_ratio)}" '
+                       f'offset="{format_float_no_exp(gear.gear_offset)}"/>\n')
+            return  # URDF allows one <mimic> per joint
+
+    @staticmethod
+    def _get_parent_node(node):
+        """Return the node connected to the input port, or None"""
+        for input_port in node.input_ports():
+            for connected_port in input_port.connected_ports():
+                return connected_port.node()
+        return None
+
     def _write_joint(self, file, parent_node, child_node):
         """jointtext"""
         try:
@@ -16516,8 +16557,7 @@ class CustomNodeGraph(NodeGraph):
                 # を持てないので equality 関連は Export URDF 時に警告済み。
                 elif rot_axis == 5:  # Slide → prismatic
                     # Default to X axis (use slide_axis if available)
-                    slide_axis_id = getattr(child_node, 'slide_axis', 0)
-                    axis = [1, 0, 0] if slide_axis_id == 0 else ([0, 1, 0] if slide_axis_id == 1 else [0, 0, 1])
+                    axis = joint_axis_vector(child_node)
                     file.write(f'  <joint name="{_xa(joint_name)}" type="prismatic">\n')
                     file.write(f'    <origin xyz="{origin_xyz[0]} {origin_xyz[1]} {origin_xyz[2]}" rpy="{origin_rpy[0]} {origin_rpy[1]} {origin_rpy[2]}"/>\n')
                     file.write(f'    <axis xyz="{axis[0]} {axis[1]} {axis[2]}"/>\n')
@@ -16532,17 +16572,12 @@ class CustomNodeGraph(NodeGraph):
                     damping = getattr(child_node, 'joint_damping', 0.0)
                     friction = getattr(child_node, 'joint_frictionloss', 0.0)
                     file.write(f'    <dynamics damping="{damping}" friction="{friction}"/>\n')
+                    self._write_urdf_mimic(file, child_node)
                     file.write('  </joint>\n')
                 else:
                     # revolute (0=X, 1=Y, 2=Z)
                     file.write(f'  <joint name="{_xa(joint_name)}" type="revolute">\n')
-                    axis = [0, 0, 0]
-                    if rot_axis == 0:    # X-axis
-                        axis = [1, 0, 0]
-                    elif rot_axis == 1:  # Y-axis
-                        axis = [0, 1, 0]
-                    else:                # Z-axis
-                        axis = [0, 0, 1]
+                    axis = joint_axis_vector(child_node)
 
                     file.write(f'    <origin xyz="{origin_xyz[0]} {origin_xyz[1]} {origin_xyz[2]}" rpy="{origin_rpy[0]} {origin_rpy[1]} {origin_rpy[2]}"/>\n')
                     file.write(f'    <axis xyz="{axis[0]} {axis[1]} {axis[2]}"/>\n')
@@ -16572,6 +16607,7 @@ class CustomNodeGraph(NodeGraph):
                     damping = getattr(child_node, 'joint_damping', 0.0)
                     friction = getattr(child_node, 'joint_frictionloss', 0.0)
                     file.write(f'    <dynamics damping="{damping}" friction="{friction}"/>\n')
+                    self._write_urdf_mimic(file, child_node)
 
                     file.write('  </joint>\n')
 
@@ -17078,8 +17114,8 @@ class CustomNodeGraph(NodeGraph):
             for connected_port in port.connected_ports():
                 child_node = connected_port.node()
                 if child_node not in visited_nodes:
-                    # Skip CoincidentNode (constraint-only, not a physical link)
-                    if isinstance(child_node, CoincidentNode):
+                    # Skip constraint nodes (constraint-only, not a physical link)
+                    if isinstance(child_node, ConstraintNode):
                         continue
                     # Massless decoration link output massless decoration
                     if not (hasattr(child_node, 'massless_decoration') and child_node.massless_decoration):
@@ -17855,6 +17891,7 @@ class CustomNodeGraph(NodeGraph):
         # 名前を引けるようにする。robot ファイル 1 本を書き終えたら次回 export で
         # また白紙から作り直せば良いので、常にここで空初期化する。
         self._exported_body_name_map = {}
+        self._exported_joint_name_map = {}  # node -> joint name, for gears
 
         # open_mjcf_for_write / MJCF_XML_DECLARATION は Importer 側の共通ヘルパ。
         # Windows-JP など platform default codec が cp932 の環境でも必ず UTF-8 で
@@ -18029,8 +18066,10 @@ class CustomNodeGraph(NodeGraph):
                 # <position> actuator を出さない。前段駆動 joint が動けば
                 # <equality connect> 経由で追従するため、駆動側とは別に指令を
                 # 与えると constraint と競合してシミュレーションが不安定になる。
+                # Followers of exported gears are moved by the driver, so no actuator either.
                 actuator_joints = [ji for ji in created_joints
-                                   if not ji.get('is_free_joint')]
+                                   if not ji.get('is_free_joint')
+                                   and ji['joint_name'] not in self._geared_follower_joints]
                 if actuator_joints:
                     f.write('  <actuator>\n')
                     for joint_info in actuator_joints:
@@ -18091,7 +18130,8 @@ class CustomNodeGraph(NodeGraph):
           4. 各 <connect> の anchor がグラフ側の point.xyz と 1e-6 tolerance で一致
         いずれも自動修復はせず、警告表示に留める (ダイアログ側で "export 成功"扱い)。
         """
-        issues: list[str] = []
+        # Gears that could not be exported
+        issues: list[str] = list(self._skipped_gear_messages)
 
         # (1) XML declaration + UTF-8
         try:
@@ -18501,6 +18541,37 @@ class CustomNodeGraph(NodeGraph):
             return m[node]
         return self._sanitize_name(self._export_link_name(fallback_name))
 
+    def _mjcf_gear_lines(self):
+        """Return one <joint> equality line per valid GearNode.
+
+        Also records the follower joints (_geared_follower_joints) and the reasons
+        why gears were left out (_skipped_gear_messages)."""
+        lines = []
+        self._geared_follower_joints = set()
+        self._skipped_gear_messages = []
+        joint_names = getattr(self, '_exported_joint_name_map', {})
+        for gear in self.all_nodes():
+            if not isinstance(gear, GearNode):
+                continue
+            problem = gear.problem()
+            if not problem:
+                missing = [f"'{node.name()}'" for node in (gear.driver_node(), gear.follower_node())
+                           if node not in joint_names]
+                if missing:
+                    problem = (f"{' and '.join(missing)} has no joint in the MJCF "
+                               "(root link or hidden part)")
+            if problem:
+                self._skipped_gear_messages.append(f"Gear '{gear.name()}' was not exported: {problem}")
+                print(f"Warning: {self._skipped_gear_messages[-1]}")
+                continue
+            driver_joint = joint_names[gear.driver_node()]
+            follower_joint = joint_names[gear.follower_node()]
+            self._geared_follower_joints.add(follower_joint)
+            lines.append(
+                f'    <joint name="{_xa(gear.name())}" joint1="{_xa(follower_joint)}" joint2="{_xa(driver_joint)}" '
+                f'polycoef="{format_float_no_exp(gear.gear_offset)} {format_float_no_exp(gear.gear_ratio)} 0 0 0"/>\n')
+        return lines
+
     def _write_mjcf_equality_constraints(self, file, nodes_map):
         """textjointtextMJCFtextequalitytext
 
@@ -18511,7 +18582,9 @@ class CustomNodeGraph(NodeGraph):
         # Collect Coincident constraints
         coincident_constraints = self._collect_coincident_constraints()
 
-        if not self.closed_loop_joints and not coincident_constraints:
+        gear_lines = self._mjcf_gear_lines()
+
+        if not self.closed_loop_joints and not coincident_constraints and not gear_lines:
             return
 
         file.write('  <equality>\n')
@@ -18541,6 +18614,10 @@ class CustomNodeGraph(NodeGraph):
                 f'solimp="{DEFAULT_MJCF_CONNECT_SOLIMP}"/>\n'
             )
             print(f"  Added coincident constraint: {name} ({body1} <-> {body2})")
+
+        # Write gears (joint1 follows joint2)
+        for line in gear_lines:
+            file.write(line)
 
         for joint_data in self.closed_loop_joints:
             joint_name = joint_data['name']
@@ -19246,8 +19323,8 @@ class CustomNodeGraph(NodeGraph):
             print(f"Skipping node with hide_mesh=True: {node.name()}")
             return
 
-        # Skip CoincidentNode (constraint-only node, not a physical body)
-        if isinstance(node, CoincidentNode):
+        # Skip constraint nodes (constraint-only node, not a physical body)
+        if isinstance(node, ConstraintNode):
             print(f"Skipping CoincidentNode: {node.name()} (constraint-only)")
             return
 
@@ -19500,6 +19577,8 @@ class CustomNodeGraph(NodeGraph):
                 unique_joint_name = f"{original_joint_name}_{counter}"
                 counter += 1
             used_joint_names.add(unique_joint_name)
+            if hasattr(self, "_exported_joint_name_map"):
+                self._exported_joint_name_map[node] = unique_joint_name
             
             if unique_joint_name != original_joint_name:
                 print(f"  ⚠ Joint name '{original_joint_name}' already exists, renamed to '{unique_joint_name}'")
@@ -19779,8 +19858,8 @@ class CustomNodeGraph(NodeGraph):
                 if hasattr(child_node, 'hide_mesh') and child_node.hide_mesh:
                     continue
 
-                # Skip CoincidentNode (constraint-only, not a physical body)
-                if isinstance(child_node, CoincidentNode):
+                # Skip constraint nodes (constraint-only, not a physical body)
+                if isinstance(child_node, ConstraintNode):
                     continue
 
                 # Get port_index enumerate
@@ -19824,7 +19903,7 @@ class CustomNodeGraph(NodeGraph):
         try:
             indent_str = ' ' * indent
             axis_id = info['axis_id']
-            axis_vec = [[1, 0, 0], [0, 1, 0], [0, 0, 1]][axis_id]
+            axis_vec = joint_axis_vector(child_node)
             backlash_rad = info['backlash_rad']
             damping = info['damping']
 
@@ -19904,13 +19983,12 @@ class CustomNodeGraph(NodeGraph):
 
     def _get_joint_info(self, parent_node, child_node, port_index, created_joints):
         """jointtextgettext"""
-        # Skip CoincidentNode (constraint-only, not a joint)
-        if isinstance(child_node, CoincidentNode):
+        # Skip constraint nodes (constraint-only, not a joint)
+        if isinstance(child_node, ConstraintNode):
             return None
 
         joint_xyz = [0, 0, 0]
         joint_rpy = [0, 0, 0]
-        joint_axis = [1, 0, 0]
 
         # Get RPY RPY
         # Use angle if available (UI-edited value), otherwise fallback to rpy
@@ -19922,15 +20000,7 @@ class CustomNodeGraph(NodeGraph):
         # Get TODO
         rot_axis = getattr(child_node, 'rotation_axis', 0)
         is_free_joint = bool(getattr(child_node, 'is_free_joint', False))
-        if rot_axis == 0:
-            joint_axis = [1, 0, 0]
-        elif rot_axis == 1:
-            joint_axis = [0, 1, 0]
-        elif rot_axis == 2:
-            joint_axis = [0, 0, 1]
-        elif rot_axis == 5:  # Slide
-            slide_axis_id = getattr(child_node, 'slide_axis', 0)
-            joint_axis = [1, 0, 0] if slide_axis_id == 0 else ([0, 1, 0] if slide_axis_id == 1 else [0, 0, 1])
+        joint_axis = joint_axis_vector(child_node)
 
         # Todo
         # is_free_joint=True の分岐 (閉ループ端点):
@@ -20600,6 +20670,7 @@ if __name__ == '__main__':
             "--spacer2--": None,  # Dummy key for spacer
             "Add Node": None,
             "Add Coincident": None,
+            "Add Gear": None,
             "Delete Node": None,
             "Check Inertia": None,
             "Build r_ from l_": None,
@@ -20648,6 +20719,13 @@ if __name__ == '__main__':
             lambda: graph.create_node(
                 'insilico.nodes.CoincidentNode',
                 name=f'Coincident_{len([n for n in graph.all_nodes() if isinstance(n, CoincidentNode)])}',
+                pos=QtCore.QPointF(50, 0)
+            )
+        )
+        buttons["Add Gear"].clicked.connect(
+            lambda: graph.create_node(
+                'insilico.nodes.GearNode',
+                name=f'Gear_{len([n for n in graph.all_nodes() if isinstance(n, GearNode)])}',
                 pos=QtCore.QPointF(50, 0)
             )
         )

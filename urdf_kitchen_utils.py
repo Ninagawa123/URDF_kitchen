@@ -237,6 +237,36 @@ class CustomColorDialog(QtWidgets.QColorDialog):
 # RENDERING UTILITIES (Mac M4 Compatibility)
 # ============================================================================
 
+class ViewportLabel(QtWidgets.QLabel):
+    """QLabel that shows rendered frames without touching the window layout.
+
+    QLabel.setPixmap() requests a new layout for every frame, which made the whole
+    window resize and repaint during animations."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._frame = None
+
+    def setPixmap(self, pixmap):
+        """Show the frame centered at its own size"""
+        if self._frame is None:
+            self.clear()  # Remove the placeholder text
+        self._frame = pixmap
+        self.update()
+
+    def pixmap(self):
+        return self._frame if self._frame is not None else super().pixmap()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)  # Background and border
+        if self._frame is not None:
+            painter = QtGui.QPainter(self)
+            painter.setClipRect(self.contentsRect())
+            painter.drawPixmap((self.width() - self._frame.width()) // 2,
+                               (self.height() - self._frame.height()) // 2, self._frame)
+            painter.end()
+
+
 class OffscreenRenderer:
     """
     Manages offscreen VTK rendering to QLabel for Mac M4 compatibility.
@@ -278,7 +308,7 @@ class OffscreenRenderer:
             w2i = vtk.vtkWindowToImageFilter()
             w2i.SetInput(self.render_window)
             w2i.ReadFrontBufferOff()
-            w2i.ShouldRerenderOn()
+            w2i.ShouldRerenderOff()  # Already rendered above
             w2i.Modified()
             w2i.Update()
 
@@ -4382,3 +4412,11 @@ def resolve_path_in_xml_element(elem, attr_names, xacro_file_path, verbose=False
 # URDF PARSER
 # ============================================================================
 
+
+def split_joint_axis(axis):
+    """Split a joint axis vector into (axis index 0:X 1:Y 2:Z, is_reversed).
+
+    Nodes store the axis index and the direction separately, so a tilted axis
+    is approximated by its largest component."""
+    index = max(range(3), key=lambda i: abs(axis[i]))
+    return index, axis[index] < 0

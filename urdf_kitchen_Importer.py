@@ -35,6 +35,7 @@ from PySide6 import QtWidgets, QtCore, QtGui
 # Import utilities from urdf_kitchen_utils
 from urdf_kitchen_utils import (
     bulk_load,
+    split_joint_axis,
     ConversionUtils,
     resolve_ros_find_syntax,
     resolve_file_path_aggressive,
@@ -1012,6 +1013,15 @@ class URDFParser:
             if dynamics_elem is not None:
                 joint_data['dynamics']['damping'] = float(dynamics_elem.get('damping', 0.0))
                 joint_data['dynamics']['friction'] = float(dynamics_elem.get('friction', 0.0))
+
+            # Parse mimic (gear)
+            mimic_elem = joint_elem.find('mimic')
+            if mimic_elem is not None:
+                joint_data['mimic'] = {
+                    'joint': mimic_elem.get('joint', ''),
+                    'multiplier': float(mimic_elem.get('multiplier', 1.0)),
+                    'offset': float(mimic_elem.get('offset', 0.0)),
+                }
 
             joints_data.append(joint_data)
 
@@ -2249,6 +2259,8 @@ class MJCFParser:
         if self.verbose:
             print(f"Parsed {len(closed_loop_joints)} closed-loop joints from equality section")
 
+        gears = [gear for gear in map(self._parse_gear, root.findall('equality/*')) if gear]
+
         # Parse actuators
         actuators_data = self._parse_actuators(root, default_classes, angle_unit)
 
@@ -2268,6 +2280,7 @@ class MJCFParser:
             'default_classes': default_classes,
             'import_warnings': self._import_warnings,
             'closed_loop_joints': closed_loop_joints,  # Add closed-loop joint information
+            'gears': gears,
             'actuators': actuators_data,  # Add actuator parameters
             'ir': ir  # New IR structure
         }
@@ -3696,18 +3709,16 @@ class MJCFParser:
                 # if self.verbose:
                 #     print(f"{'  ' * level}    Joint '{joint_name}' ref angle: {ref_value} {angle_unit} = {ref_angle_deg} degrees")
 
-            # Nodes only store which axis is used (always the positive direction).
-            # Reversing the axis is equivalent to negating the joint coordinate.
+            # Nodes store the axis and its direction (axis_reversed) separately
             if joint_type in ('hinge', 'slide'):
-                if axis_local[max_idx] < 0:
-                    joint_data['axis'] = [-v for v in joint_data['axis']]
-                    limit = joint_data['limit']
-                    limit['lower'], limit['upper'] = -limit['upper'], -limit['lower']
-                    if 'slide_lower' in joint_data:
-                        joint_data['slide_lower'], joint_data['slide_upper'] = (
-                            -joint_data['slide_upper'], -joint_data['slide_lower'])
-                    if 'ref' in joint_data:
-                        joint_data['ref'] = -joint_data['ref']
+                body_data['axis_reversed'] = axis_local[max_idx] < 0
+                if body_data['axis_reversed'] and 'ref' in joint_data:
+                    # ref becomes body_angle, which turns around the positive axis.
+                    # Limits are stored with body_angle added, so shift them as well.
+                    ref_rad = math.radians(joint_data['ref'])
+                    joint_data['ref'] = -joint_data['ref']
+                    joint_data['limit']['lower'] -= 2 * ref_rad
+                    joint_data['limit']['upper'] -= 2 * ref_rad
 
                 axis_length = math.sqrt(sum(v * v for v in axis_local))
                 if abs_axis[max_idx] < 0.999 * axis_length:
@@ -4229,6 +4240,17 @@ class MJCFParser:
             body_name = body['parent']
         return rotation, position
 
+    @staticmethod
+    def _parse_gear(elem):
+        """Parse an equality <joint> with a linear relation. Returns None if it is anything else."""
+        if elem.tag != 'joint' or not elem.get('joint1') or not elem.get('joint2'):
+            return None
+        polycoef = [float(v) for v in elem.get('polycoef', '0 1 0 0 0').split()]
+        if len(polycoef) < 2 or any(polycoef[2:]) or elem.get('active', 'true') == 'false':
+            return None
+        return {'follower_joint': elem.get('joint1'), 'driver_joint': elem.get('joint2'),
+                'offset': polycoef[0], 'ratio': polycoef[1], 'name': elem.get('name')}
+
     def _parse_equality(self, root, bodies_data):
         """Parse equality constraints (closed-loop joints) from MJCF.
 
@@ -4262,7 +4284,7 @@ class MJCFParser:
         body_dict = {body['name']: body for body in bodies_data}
 
         for elem in equality_elem:
-            if elem.tag != 'connect':
+            if elem.tag != 'connect' and self._parse_gear(elem) is None:
                 targets = [elem.get(key) for key in ('joint1', 'joint2', 'body1', 'body2') if elem.get(key)]
                 self._import_warnings.append(
                     f"Equality <{elem.tag}> '{elem.get('name', '')}' ({', '.join(targets)}) was not imported")
@@ -4744,6 +4766,36 @@ def _collapse_mjcf_backlash(bodies_data, bodies_data_list, joints_data, verbose=
         bodies_data_list[:] = [b for b in bodies_data_list if b.get('name') not in to_remove_bodies]
 
     return collapsed_children
+
+
+def _create_gear_nodes(graph, nodes, joints_data, gears):
+    """Create a GearNode for each gear and connect it to the nodes that own the joints.
+
+    gears: list[dict] with 'driver_joint', 'follower_joint', 'ratio', 'offset' and optional 'name'
+    """
+    joint_to_node = {joint['name']: nodes.get(joint['child']) for joint in joints_data}
+    for gear in gears:
+        driver = joint_to_node.get(gear['driver_joint'])
+        follower = joint_to_node.get(gear['follower_joint'])
+        if driver is None or follower is None:
+            print(f"Warning: gear {gear['driver_joint']} -> {gear['follower_joint']} skipped: joint not found")
+            continue
+
+        # Place the gear to the right of both nodes
+        positions = [driver.pos(), follower.pos()]
+        gear_node = graph.create_node(
+            'insilico.nodes.GearNode',
+            name=gear.get('name') or f"Gear_{follower.name()}",
+            pos=(max(p[0] for p in positions) + 200, sum(p[1] for p in positions) / 2),
+        )
+        gear_node.gear_ratio = gear['ratio']
+        gear_node.gear_offset = gear['offset']
+        for node, input_name in ((driver, 'driver'), (follower, 'follower')):
+            port_name = node._add_output()
+            node.points[-1]['name'] = f"gear_{input_name}"
+            node.get_output(port_name).connect_to(gear_node.get_input(input_name))
+        gear_node.update_color_by_connection()
+        print(f"Created GearNode '{gear_node.name()}': {driver.name()} -> {follower.name()} (ratio {gear['ratio']})")
 
 
 def _apply_pending_backlash_to_nodes(graph, links_data, nodes, verbose=True):
@@ -5716,21 +5768,10 @@ def import_urdf(graph):
                 elif joint_data['type'] == 'prismatic':
                     # Prismatic (slide) joint
                     child_node.rotation_axis = 5  # Slide
-                    # Determine slide_axis from joint axis (0:X, 1:Y, 2:Z)
-                    if len(axis) >= 3:
-                        abs_axis = [abs(v) for v in axis]
-                        child_node.slide_axis = abs_axis.index(max(abs_axis))
-                    else:
-                        child_node.slide_axis = 0  # Default X
+                    child_node.slide_axis, child_node.axis_reversed = split_joint_axis(axis)
                     print(f"  ✓ Prismatic joint: rotation_axis=5 (Slide), slide_axis={child_node.slide_axis}")
-                elif len(axis) >= 3 and abs(axis[0]) > 0.9:
-                    child_node.rotation_axis = 0  # X axis
-                elif len(axis) >= 3 and abs(axis[1]) > 0.9:
-                    child_node.rotation_axis = 1  # Y axis
-                elif len(axis) >= 3:
-                    child_node.rotation_axis = 2  # Z axis
                 else:
-                    child_node.rotation_axis = 3  # Fixed (default)
+                    child_node.rotation_axis, child_node.axis_reversed = split_joint_axis(axis)
 
                 # Set joint limit parameters
                 # Override if defined in file, use Settings default values if undefined
@@ -5867,6 +5908,11 @@ def import_urdf(graph):
                     traceback.print_exc()
 
             # Connect decoration nodes to parent links
+            _create_gear_nodes(graph, nodes, joints_data, [
+                {'driver_joint': joint['mimic']['joint'], 'follower_joint': joint['name'],
+                 'ratio': joint['mimic']['multiplier'], 'offset': joint['mimic']['offset']}
+                for joint in joints_data if 'mimic' in joint])
+
             print("\n=== Connecting Decoration Nodes ===")
             for node_name, node in nodes.items():
                 # Check if node has _parent_link_name attribute (decoration node)
@@ -6965,6 +7011,8 @@ def _import_mjcf(graph):
                 if 'rpy' in body_data and any(a != 0.0 for a in body_data['rpy']):
                     print(f"  ℹ Body orientation from MJCF (will be set in parent's point['rpy']): {[math.degrees(a) for a in body_data['rpy']]} degrees")
 
+                node.axis_reversed = body_data.get('axis_reversed', False)
+
                 # Set rotation axis (from joint element's axis attribute)
                 if 'rotation_axis' in body_data and body_data['rotation_axis'] is not None:
                     node.rotation_axis = body_data['rotation_axis']
@@ -7814,6 +7862,8 @@ def _import_mjcf(graph):
                 print(f"\nCreated {len(coincident_nodes)} CoincidentNodes from equality constraints")
             else:
                 print("No equality constraints found in MJCF")
+
+            _create_gear_nodes(graph, nodes, joints_data, mjcf_data.get('gears', []))
 
             # Load meshes to STL viewer
             print("\n=== Loading meshes to 3D viewer ===")
